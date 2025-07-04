@@ -5,7 +5,7 @@ const cors = require('cors');
 const morgan = require('morgan');
 const rateLimit = require('express-rate-limit');
 
-// const routes = require('./routes');
+const authRoutes = require('./modules/auth/authRoutes');
 const { logger, stream } = require('./config/logger');
 const {morganMiddleware} = require('./middlewares/morgan.middleware')
 
@@ -31,7 +31,7 @@ app.use(express.urlencoded({ extended: true }));
 app.use(morganMiddleware);
 
 // Routes
-//app.use('/api/v1', routes);
+app.use('/api/v1/auth', authRoutes);
 
 // 404 handler
 app.use((req, res, next) => {
