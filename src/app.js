@@ -33,6 +33,12 @@ app.use(morganMiddleware);
 // Routes
 app.use('/api/v1/auth', authRoutes);
 
+app.get('/health',(req,res)=>{
+  return res.status(200).json({
+    message:"Hii, I'm PE Entertainment server"
+  })
+})
+
 // 404 handler
 app.use((req, res, next) => {
   res.status(404).json({

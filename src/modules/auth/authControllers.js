@@ -517,7 +517,6 @@ const verifyEmail = async (req, res) => {
 
     const tokenEntry = await EmailVerificationToken.findOne({ userId });
     const isExpired = tokenEntry?.expiresAt < new Date();
-
     if (!tokenEntry || tokenEntry.token !== otp || isExpired) {
       if (isExpired) {
         await EmailVerificationToken.deleteOne({ userId });
