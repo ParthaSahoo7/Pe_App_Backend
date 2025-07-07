@@ -4,6 +4,7 @@ const helmet = require('helmet');
 const cors = require('cors');
 const morgan = require('morgan');
 const rateLimit = require('express-rate-limit');
+const mongoose = require('mongoose')
 
 const authRoutes = require('./modules/auth/authRoutes');
 const { logger, stream } = require('./config/logger');
