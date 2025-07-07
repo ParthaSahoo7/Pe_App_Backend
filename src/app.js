@@ -33,11 +33,38 @@ app.use(morganMiddleware);
 // Routes
 app.use('/api/v1/auth', authRoutes);
 
-app.get('/health',(req,res)=>{
-  return res.status(200).json({
-    message:"Hii, I'm PE Entertainment server"
-  })
-})
+app.get('/health', async (req, res) => {
+  let dbStatus = 'disconnected';
+  let dbMessage = 'Database is not connected.';
+
+  switch (mongoose.connection.readyState) {
+    case 0:
+      dbStatus = 'disconnected';
+      dbMessage = 'Database is disconnected.';
+      break;
+    case 1:
+      dbStatus = 'connected';
+      dbMessage = 'Database is connected successfully.';
+      break;
+    case 2:
+      dbStatus = 'connecting';
+      dbMessage = 'Database is currently connecting.';
+      break;
+    case 3:
+      dbStatus = 'disconnecting';
+      dbMessage = 'Database is disconnecting.';
+      break;
+  }
+
+  const isHealthy = dbStatus === 'connected';
+
+  return res.status(isHealthy ? 200 : 500).json({
+    status: isHealthy ? 'OK' : 'ERROR',
+    server: "PE Entertainment server is running.",
+    database: dbMessage
+  });
+});
+
 
 // 404 handler
 app.use((req, res, next) => {
