@@ -34,7 +34,7 @@ app.use(morganMiddleware);
 // Routes
 app.use('/api/v1/auth', authRoutes);
 
-app.get('/health', async (req, res) => {
+app.get('/api/health', async (req, res) => {
   let dbStatus = 'disconnected';
   let dbMessage = 'Database is not connected.';
 
