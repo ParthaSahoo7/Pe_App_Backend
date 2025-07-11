@@ -680,14 +680,16 @@ const verifyPhone = async (req, res) => {
   }
 };
 
-const googleAuth = async (req, res) => {
+const googleAuth = async (req, res) => { 
   const log = createRequestLogger(req);
   log.info("Incoming Google auth request");
+  console.log("Google auth request body:", req.body);
+  
 
   try {
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
-      log.warn("Validation failed during Google auth");
+      log.warn("Validation failed during Goog auth");
       return res.status(400).json(
         errorResponse(
           {
@@ -701,9 +703,14 @@ const googleAuth = async (req, res) => {
 
     const { idToken } = req.body;
     const ticket = await googleClient.verifyIdToken({
-      idToken,
-      audience: process.env.GOOGLE_CLIENT_ID,
-    });
+  idToken,
+  audience: [
+    process.env.GOOGLE_CLIENT_ID_WEB,
+    process.env.GOOGLE_CLIENT_ID_IOS,
+    process.env.GOOGLE_CLIENT_ID_ANDROID,
+  ],
+});
+
     const payload = ticket.getPayload();
 
     const user = await authService.googleAuth(payload);

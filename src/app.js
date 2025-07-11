@@ -7,6 +7,11 @@ const rateLimit = require('express-rate-limit');
 const mongoose = require('mongoose')
 
 const authRoutes = require('./modules/auth/authRoutes');
+try{
+const mediaRoutes = require('./modules/media/mediaRoutes');
+}catch(e){
+  console.error("Media routes not loaded. Error:", e.message);
+}
 const { logger, stream } = require('./config/logger');
 const {morganMiddleware} = require('./middlewares/morgan.middleware')
 
@@ -33,6 +38,7 @@ app.use(morganMiddleware);
 
 // Routes
 app.use('/api/v1/auth', authRoutes);
+app.use('/api/v1/media',mediaRoutes);
 
 app.get('/api/health', async (req, res) => {
   let dbStatus = 'disconnected';
