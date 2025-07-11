@@ -18,16 +18,17 @@ const initiateUploadController = async (req, res) => {
     }
 
     const { filename, contentType } = req.body;
-    const userId = req.user._id;
+    const userId = req.user.userId;
 
-    const { mediaId, uploadId, key } = await mediaService.initiateUpload(userId, { filename, contentType });
-
+    const { uploadId, key } = await mediaService.initiateUpload(userId, { filename, contentType });
+    console.log('uploadId', uploadId);
+    console.log('key', key);
     return res.status(200).json(successResponse({
-      mediaId,
       uploadId,
       key,
     }, 'Multipart upload initiated successfully. Request presigned URLs for parts.'));
   } catch (error) {
+    console.log('error', error);
     log.error(`Error initiating upload: ${error.message}`);
     return res.status(500).json(errorResponse({
       message: 'Failed to initiate upload. Please try again.',
@@ -38,7 +39,7 @@ const initiateUploadController = async (req, res) => {
 const getPresignedUrlsController = async (req, res) => {
   const log = createRequestLogger(req);
   log.info('Generating presigned URLs for multipart upload');
-
+  console.log('req.body', req.body);
   try {
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
@@ -49,10 +50,10 @@ const getPresignedUrlsController = async (req, res) => {
       }, 400));
     }
 
-    const { mediaId, totalParts } = req.body;
-    const userId = req.user._id;
+    const { uploadId, key, partNumbers } = req.body;
+    const userId = req.user.userId;
 
-    const urls = await mediaService.getPresignedUrls(userId, mediaId, totalParts);
+    const urls = await mediaService.getPresignedUrls(userId, uploadId, key, partNumbers);
 
     return res.status(200).json(successResponse(urls, 'Presigned URLs generated successfully.'));
   } catch (error) {
@@ -77,10 +78,12 @@ const completeUploadController = async (req, res) => {
       }, 400));
     }
 
-    const { mediaId, duration, title, description, type, visibility, genres, tags, language, ageRating, parts } = req.body;
+    const { uploadId, key, duration, title, description, type, visibility, genres, tags, language, ageRating, parts } = req.body;
     const userId = req.user._id;
 
-    const media = await mediaService.completeUpload(userId, mediaId, {
+    const media = await mediaService.completeUpload(userId, {
+      uploadId,
+      key,
       duration,
       title,
       description,
@@ -101,6 +104,34 @@ const completeUploadController = async (req, res) => {
     log.error(`Error completing upload: ${error.message}`);
     return res.status(400).json(errorResponse({
       message: error.message || 'Failed to complete upload.',
+    }, 400));
+  }
+};
+
+const abortUploadController = async (req, res) => {
+  const log = createRequestLogger(req);
+  log.info('Aborting media upload');
+
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      log.warn('Validation failed during abort upload');
+      return res.status(400).json(errorResponse({
+        message: 'Invalid input for aborting upload',
+        errors: errors.array(),
+      }, 400));
+    }
+
+    const { uploadId, key } = req.body;
+    const userId = req.user._id;
+
+    const result = await mediaService.abortUpload(userId, uploadId, key);
+
+    return res.status(200).json(successResponse(result, 'Multipart upload aborted successfully.'));
+  } catch (error) {
+    log.error(`Error aborting upload: ${error.message}`);
+    return res.status(400).json(errorResponse({
+      message: error.message || 'Failed to abort upload.',
     }, 400));
   }
 };
@@ -140,7 +171,7 @@ const getAllMediaController = async (req, res) => {
   log.info('Fetching all media');
 
   try {
-    const userId = req.user._id;
+    const userId = req.user.userId;
     const media = await mediaService.getAllMedia(userId, req.query);
 
     return res.status(200).json(successResponse(media, 'Media retrieved successfully'));
@@ -216,6 +247,7 @@ module.exports = {
   initiateUploadController,
   getPresignedUrlsController,
   completeUploadController,
+  abortUploadController,
   getMediaAccessUrlController,
   getAllMediaController,
   getMediaByIdController,

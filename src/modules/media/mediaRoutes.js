@@ -19,8 +19,11 @@ router.post(
   '/presigned-urls',
   authorizeUser,
   [
-    check('mediaId', 'Media ID is required').isMongoId(),
-    check('totalParts', 'Total parts is required').isInt({ min: 1 }),
+    check('uploadId', 'Upload ID is required').notEmpty(),
+    check('key', 'S3 key is required').notEmpty(),
+    check('partNumbers', 'Part numbers must be an array of integers').isArray({ min: 1 }).custom((value) => {
+      return value.every(num => Number.isInteger(num) && num >= 1);
+    }),
   ],
   mediaController.getPresignedUrlsController
 );
@@ -29,12 +32,24 @@ router.post(
   '/complete-upload',
   authorizeUser,
   [
-    check('mediaId', 'Media ID is required').isMongoId(),
+    check('uploadId', 'Upload ID is required').notEmpty(),
+    check('key', 'S3 key is required').notEmpty(),
     check('duration', 'Duration is required').isNumeric(),
     check('title', 'Title is required').notEmpty(),
     check('type', 'Media type is required').isIn(['movie', 'music', 'podcast']),
+    check('parts', 'Parts must be an array').isArray({ min: 1 }),
   ],
   mediaController.completeUploadController
+);
+
+router.post(
+  '/abort-upload',
+  authorizeUser,
+  [
+    check('uploadId', 'Upload ID is required').notEmpty(),
+    check('key', 'S3 key is required').notEmpty(),
+  ],
+  mediaController.abortUploadController
 );
 
 router.post(

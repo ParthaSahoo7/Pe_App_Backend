@@ -1,11 +1,25 @@
-const AWS = require('aws-sdk');
 const { v4: uuidv4 } = require('uuid');
-const { S3Client, CreateMultipartUploadCommand, UploadPartCommand, CompleteMultipartUploadCommand } = require('@aws-sdk/client-s3');
+const {
+  S3Client,
+  CreateMultipartUploadCommand,
+  UploadPartCommand,
+  CompleteMultipartUploadCommand,
+  GetObjectCommand,
+  DeleteObjectCommand,
+  ListMultipartUploadsCommand,
+  AbortMultipartUploadCommand,
+} = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
+const {
+  MediaConvertClient,
+  CreateJobCommand,
+} = require('@aws-sdk/client-mediaconvert');
 const Media = require('../../models/Media');
 const MediaVariant = require('../../models/MediaVariant');
+const UserAuth = require('../../models/UserAuth');
 const { createRequestLogger } = require('../../utils/requestLogger');
 
+// Initialize S3 client (v3)
 const s3 = new S3Client({
   region: process.env.AWS_REGION,
   credentials: {
@@ -14,11 +28,14 @@ const s3 = new S3Client({
   },
 });
 
-const mediaConvert = new AWS.MediaConvert({
-  endpoint: process.env.AWS_MEDIACONVERT_ENDPOINT,
-  accessKeyId: process.env.AWS_ACCESS_KEY_ID,
-  secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
+// Initialize MediaConvert client (v3)
+const mediaConvert = new MediaConvertClient({
   region: process.env.AWS_REGION,
+  endpoint: process.env.AWS_MEDIACONVERT_ENDPOINT,
+  credentials: {
+    accessKeyId: process.env.AWS_ACCESS_KEY_ID,
+    secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
+  },
 });
 
 const initiateUpload = async (userId, { filename, contentType }) => {
@@ -34,36 +51,32 @@ const initiateUpload = async (userId, { filename, contentType }) => {
   });
 
   const result = await s3.send(command);
+  log.info(`Multipart upload initiated for key: ${key}`);
 
-  const media = new Media({
-    uploadedBy: userId,
-    uploaderType: 'user',
-    s3KeyOriginal: key,
-    transcodingStatus: 'pending',
-    uploadId: result.UploadId, // Store uploadId
-  });
-
-  await media.save();
-  log.info(`Media metadata saved for mediaId: ${media._id}`);
-
-  return { mediaId: media._id, uploadId: result.UploadId, key };
+  return { uploadId: result.UploadId, key };
 };
 
-const getPresignedUrls = async (userId, mediaId, totalParts) => {
+const getPresignedUrls = async (userId, uploadId, key, partNumbers) => {
   const log = createRequestLogger({ userId });
-  log.info(`Generating presigned URLs for mediaId: ${mediaId}, totalParts: ${totalParts}`);
+  log.info(`Generating presigned URLs for uploadId: ${uploadId}, key: ${key}`);
 
-  const media = await Media.findById(mediaId);
-  if (!media || media.uploadedBy.toString() !== userId.toString()) {
-    throw new Error('Media not found or unauthorized');
+  // Validate that the multipart upload exists
+  const listCommand = new ListMultipartUploadsCommand({
+    Bucket: process.env.AWS_S3_BUCKET,
+    Prefix: `uploads/${userId}/`,
+  });
+  const { Uploads } = await s3.send(listCommand);
+  const uploadExists = Uploads?.some(upload => upload.UploadId === uploadId && upload.Key === key);
+  if (!uploadExists) {
+    throw new Error('Multipart upload not found or unauthorized');
   }
 
   const urls = [];
-  for (let partNumber = 1; partNumber <= totalParts; partNumber++) {
+  for (const partNumber of partNumbers) {
     const command = new UploadPartCommand({
       Bucket: process.env.AWS_S3_BUCKET,
-      Key: media.s3KeyOriginal,
-      UploadId: media.uploadId,
+      Key: key,
+      UploadId: uploadId,
       PartNumber: partNumber,
     });
 
@@ -75,34 +88,55 @@ const getPresignedUrls = async (userId, mediaId, totalParts) => {
   return urls;
 };
 
-const completeUpload = async (userId, mediaId, { duration, title, description, type, visibility, genres, tags, language, ageRating, parts }) => {
+const completeUpload = async (userId, { uploadId, key, duration, title, description, type, visibility, genres, tags, language, ageRating, parts }) => {
   const log = createRequestLogger({ userId });
-  log.info(`Completing multipart upload for mediaId: ${mediaId}`);
+  log.info(`Completing multipart upload for key: ${key}`);
 
-  const media = await Media.findById(mediaId);
-  if (!media || media.uploadedBy.toString() !== userId.toString()) {
-    throw new Error('Media not found or unauthorized');
+  // Validate that the multipart upload exists
+  const listCommand = new ListMultipartUploadsCommand({
+    Bucket: process.env.AWS_S3_BUCKET,
+    Prefix: `uploads/${userId}/`,
+  });
+  const { Uploads } = await s3.send(listCommand);
+  const uploadExists = Uploads?.some(upload => upload.UploadId === uploadId && upload.Key === key);
+  if (!uploadExists) {
+    throw new Error('Multipart upload not found or unauthorized');
   }
 
   const completeCommand = new CompleteMultipartUploadCommand({
     Bucket: process.env.AWS_S3_BUCKET,
-    Key: media.s3KeyOriginal,
-    UploadId: media.uploadId,
+    Key: key,
+    UploadId: uploadId,
     MultipartUpload: { Parts: parts },
   });
 
   await s3.send(completeCommand);
 
-  media.title = title;
-  media.description = description;
-  media.type = type;
-  media.visibility = visibility || 'public';
-  media.genres = genres || [];
-  media.tags = tags || [];
-  media.language = language;
-  media.ageRating = ageRating;
-  media.duration = duration;
-  media.transcodingStatus = 'processing';
+  // Fetch user to determine uploaderType
+  const user = await UserAuth.findById(userId);
+  if (!user) {
+    throw new Error('User not found');
+  }
+  const uploaderType = user.role === 'admin' || user.role === 'artist' ? user.role : 'artist'; // Default to 'artist' for consistency
+
+  // Save metadata to MongoDB
+  const media = new Media({
+    uploadedBy: userId,
+    uploaderType,
+    s3KeyOriginal: key,
+    uploadId,
+    title,
+    description,
+    type,
+    visibility: visibility || 'public',
+    genres: genres || [],
+    tags: tags || [],
+    language,
+    ageRating,
+    duration,
+    transcodingStatus: 'processing',
+  });
+
   await media.save();
 
   const job = await createMediaConvertJob(media);
@@ -261,6 +295,72 @@ const createMediaConvertJob = async (media) => {
               },
             },
           },
+          {
+            NameModifier: '_1440p',
+            VideoDescription: {
+              Width: 2560,
+              Height: 1440,
+              CodecSettings: {
+                Codec: 'H_264',
+                H264Settings: {
+                  RateControlMode: 'QVBR',
+                  MaxBitrate: 8000000,
+                },
+              },
+            },
+            AudioDescriptions: [
+              {
+                CodecSettings: {
+                  Codec: 'AAC',
+                  AacSettings: {
+                    Bitrate: 96000,
+                    CodingMode: 'CODING_MODE_2_0',
+                    SampleRate: 48000,
+                  },
+                },
+              },
+            ],
+            ContainerSettings: {
+              Container: 'M3U8',
+              M3u8Settings: {
+                AudioFramesPerPes: 4,
+                PcrControl: 'PCR_EVERY_PES_PACKET',
+              },
+            },
+          },
+          {
+            NameModifier: '_2160p',
+            VideoDescription: {
+              Width: 3840,
+              Height: 2160,
+              CodecSettings: {
+                Codec: 'H_264',
+                H264Settings: {
+                  RateControlMode: 'QVBR',
+                  MaxBitrate: 1500000,
+                },
+              },
+            },
+            AudioDescriptions: [
+              {
+                CodecSettings: {
+                  Codec: 'AAC',
+                  AacSettings: {
+                    Bitrate: 96000,
+                    CodingMode: 'CODING_MODE_2_0',
+                    SampleRate: 48000,
+                  },
+                },
+              },
+            ],
+            ContainerSettings: {
+              Container: 'M3U8',
+              M3u8Settings: {
+                AudioFramesPerPes: 4,
+                PcrControl: 'PCR_EVERY_PES_PACKET',
+              },
+            },
+          },
         ],
       },
     ],
@@ -285,7 +385,7 @@ const createMediaConvertJob = async (media) => {
     },
   };
 
-  return await mediaConvert.createJob(params).promise();
+  return await mediaConvert.send(new CreateJobCommand(params));
 };
 
 const saveMediaVariants = async (mediaId, jobOutput) => {
@@ -322,6 +422,18 @@ const saveMediaVariants = async (mediaId, jobOutput) => {
       format: 'hls',
       bitrate: 5000,
     },
+    {
+      resolution: '1440p',
+      streamUrl: `${process.env.AWS_S3_BUCKET_URL}/transcoded/${mediaId}/output_1440p.m3u8`,
+      format: 'hls',
+      bitrate: 8000,
+    },
+    {
+      resolution: '4K',
+      streamUrl: `${process.env.AWS_S3_BUCKET_URL}/transcoded/${mediaId}/output_2160p.m3u8`,
+      format: 'hls',
+      bitrate: 15000,
+    },
   ];
 
   for (const variant of variants) {
@@ -337,6 +449,33 @@ const saveMediaVariants = async (mediaId, jobOutput) => {
   await media.save();
 
   return variants;
+};
+
+const abortUpload = async (userId, uploadId, key) => {
+  const log = createRequestLogger({ userId });
+  log.info(`Aborting multipart upload for uploadId: ${uploadId}, key: ${key}`);
+
+  // Validate that the multipart upload exists and belongs to the user
+  const listCommand = new ListMultipartUploadsCommand({
+    Bucket: process.env.AWS_S3_BUCKET,
+    Prefix: `uploads/${userId}/`,
+  });
+  const { Uploads } = await s3.send(listCommand);
+  const uploadExists = Uploads?.some(upload => upload.UploadId === uploadId && upload.Key === key);
+  if (!uploadExists) {
+    throw new Error('Multipart upload not found or unauthorized');
+  }
+
+  const command = new AbortMultipartUploadCommand({
+    Bucket: process.env.AWS_S3_BUCKET,
+    Key: key,
+    UploadId: uploadId,
+  });
+
+  await s3.send(command);
+  log.info(`Multipart upload aborted for key: ${key}`);
+
+  return { message: 'Multipart upload aborted successfully' };
 };
 
 const getMediaAccessUrl = async (userId, mediaId, variantResolution) => {
@@ -359,19 +498,12 @@ const getMediaAccessUrl = async (userId, mediaId, variantResolution) => {
     s3Key = media.s3KeyOriginal;
   }
 
-  const s3Legacy = new AWS.S3({
-    accessKeyId: process.env.AWS_ACCESS_KEY_ID,
-    secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
-    region: process.env.AWS_REGION,
-  });
-
-  const params = {
+  const command = new GetObjectCommand({
     Bucket: process.env.AWS_S3_BUCKET,
     Key: s3Key,
-    Expires: 3600,
-  };
+  });
 
-  const accessUrl = await s3Legacy.getSignedUrlPromise('getObject', params);
+  const accessUrl = await getSignedUrl(s3, command, { expiresIn: 3600 });
   log.info(`Media access URL generated for s3://${process.env.AWS_S3_BUCKET}/${s3Key}`);
 
   return accessUrl;
@@ -382,7 +514,7 @@ const getAllMedia = async (userId, queryParams) => {
   log.info('Fetching all media for user');
 
   const { visibility, type, genres } = queryParams;
-  const query = { uploadedBy: userId };
+  const query = { };
 
   if (visibility) query.visibility = visibility;
   if (type) query.type = type;
@@ -425,16 +557,10 @@ const deleteMedia = async (userId, mediaId) => {
     throw new Error('Media not found or unauthorized');
   }
 
-  const s3Legacy = new AWS.S3({
-    accessKeyId: process.env.AWS_ACCESS_KEY_ID,
-    secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
-    region: process.env.AWS_REGION,
-  });
-
-  await s3Legacy.deleteObject({
+  await s3.send(new DeleteObjectCommand({
     Bucket: process.env.AWS_S3_BUCKET,
     Key: media.s3KeyOriginal,
-  }).promise();
+  }));
 
   await MediaVariant.deleteMany({ mediaId });
   await media.deleteOne();
@@ -447,6 +573,7 @@ module.exports = {
   getPresignedUrls,
   completeUpload,
   saveMediaVariants,
+  abortUpload,
   getMediaAccessUrl,
   getAllMedia,
   getMediaById,
