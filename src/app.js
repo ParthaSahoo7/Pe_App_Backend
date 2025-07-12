@@ -9,6 +9,8 @@ const mongoose = require('mongoose')
 const authRoutes = require('./modules/auth/authRoutes');
 
 const mediaRoutes = require('./modules/media/mediaRoutes');
+const mediaLibraryRoutes = require('./modules/mediaLibrary/mediaLibraryRoutes');
+const artistRoutes = require('./modules/artist/artistRoutes');
 
 const { logger, stream } = require('./config/logger');
 const {morganMiddleware} = require('./middlewares/morgan.middleware')
@@ -37,6 +39,8 @@ app.use(morganMiddleware);
 // Routes
 app.use('/api/v1/auth', authRoutes);
 app.use('/api/v1/media',mediaRoutes);
+app.use('/api/v1/media-library', mediaLibraryRoutes);
+app.use('/api/v1/artist', artistRoutes);
 
 app.get('/api/health', async (req, res) => {
   let dbStatus = 'disconnected';

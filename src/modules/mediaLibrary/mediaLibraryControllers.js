@@ -18,7 +18,7 @@ const createPlaylist = async (req, res) => {
     }
 
     const { name, description, visibility, mediaItems } = req.body;
-    const userId = req.user._id;
+    const userId = req.user.userId;
 
     const playlist = await mediaLibraryService.createPlaylist(userId, { name, description, visibility, mediaItems });
 
