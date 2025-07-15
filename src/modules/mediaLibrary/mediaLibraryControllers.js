@@ -17,10 +17,10 @@ const createPlaylist = async (req, res) => {
       }, 400));
     }
 
-    const { name, description, visibility, mediaItems } = req.body;
+    const { name, description, mediaItems, thumbnailUrl } = req.body;
     const userId = req.user.userId;
 
-    const playlist = await mediaLibraryService.createPlaylist(userId, { name, description, visibility, mediaItems });
+    const playlist = await mediaLibraryService.createPlaylist(userId, { name, description, mediaItems, thumbnailUrl });
 
     return res.status(201).json(successResponse(playlist, 'Playlist created successfully'));
   } catch (error) {
@@ -36,8 +36,8 @@ const getUserPlaylists = async (req, res) => {
   log.info('Fetching user playlists');
 
   try {
-    const userId = req.user._id;
-    const playlists = await mediaLibraryService.getUserPlaylists(userId, req.query);
+    const userId = req.user.userId;
+    const playlists = await mediaLibraryService.getUserPlaylists(userId, req.query, log);
 
     return res.status(200).json(successResponse(playlists, 'Playlists retrieved successfully'));
   } catch (error) {
@@ -62,8 +62,8 @@ const getPlaylistById = async (req, res) => {
       }, 400));
     }
 
-    const userId = req.user._id;
-    const playlist = await mediaLibraryService.getPlaylistById(userId, req.params.id);
+    const userId = req.user.userId;
+    const playlist = await mediaLibraryService.getPlaylistById(userId, req.params.id, log);
 
     return res.status(200).json(successResponse(playlist, 'Playlist retrieved successfully'));
   } catch (error) {
@@ -107,6 +107,7 @@ const addMediaToPlaylist = async (req, res) => {
   try {
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
+      console.log(`Validation errors: ${JSON.stringify(errors.array())}`);
       log.warn('Validation failed during adding media to playlist');
       return res.status(400).json(errorResponse({
         message: 'Invalid input for adding media to playlist',
@@ -115,7 +116,7 @@ const addMediaToPlaylist = async (req, res) => {
     }
 
     const { mediaId } = req.body;
-    const userId = req.user._id;
+    const userId = req.user.userId;
 
     const playlist = await mediaLibraryService.addMediaToPlaylist(userId, req.params.id, mediaId);
 
@@ -143,7 +144,7 @@ const removeMediaFromPlaylist = async (req, res) => {
     }
 
     const { mediaId } = req.body;
-    const userId = req.user._id;
+    const userId = req.user.userId;
 
     const playlist = await mediaLibraryService.removeMediaFromPlaylist(userId, req.params.id, mediaId);
 
@@ -170,7 +171,7 @@ const deletePlaylist = async (req, res) => {
       }, 400));
     }
 
-    const userId = req.user._id;
+    const userId = req.user.userId;
     await mediaLibraryService.deletePlaylist(userId, req.params.id);
 
     return res.status(200).json(successResponse(null, 'Playlist deleted successfully'));

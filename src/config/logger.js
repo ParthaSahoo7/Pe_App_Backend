@@ -2,9 +2,17 @@ const { createLogger, format, transports } = require('winston');
 const DailyRotateFile = require('winston-daily-rotate-file');
 const path = require('path');
 
-const logFormat = format.printf(({ timestamp, level, message, logId, userId, stack }) => {
-  return `${timestamp} [${level.toUpperCase()}] [logId:${logId || '-'}] [user:${userId || 'guest'}]: ${stack || message}`;
+const logFormat = format.printf((info) => {
+  const { timestamp, level, message, logId, userId, stack, ...meta } = info;
+
+  let metaStr = '';
+  if (Object.keys(meta).length > 0) {
+    metaStr = ` | meta: ${JSON.stringify(meta)}`;
+  }
+
+  return `${timestamp} [${level.toUpperCase()}] [logId:${logId || '-'}] [user:${userId || 'guest'}]: ${stack || message}${metaStr}`;
 });
+
 
 const logger = createLogger({
   level: process.env.LOG_LEVEL || 'info',

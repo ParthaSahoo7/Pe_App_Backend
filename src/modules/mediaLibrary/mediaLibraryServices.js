@@ -8,8 +8,9 @@ const Download = require('../../models/Download');
 const Media = require('../../models/Media');
 const MediaVariant = require('../../models/MediaVariant');
 const { createRequestLogger } = require('../../utils/requestLogger');
+const UserProfile = require('../../models/UserProfile');
 
-const createPlaylist = async (userId, { name, description, visibility, mediaItems }) => {
+const createPlaylist = async (userId, { name, description, mediaItems, thumbnailUrl }) => {
   const log = createRequestLogger({ userId });
   log.info(`Creating playlist: ${name}`);
 
@@ -20,46 +21,80 @@ const createPlaylist = async (userId, { name, description, visibility, mediaItem
     }
   }
 
+  const user = await UserProfile.find({userId});
+  if (!user) {
+    throw new Error('User not found');
+  }
+  console.log("user",user[0].role);
+
   const playlist = new Playlist({
-    userId,
     name,
+    createdBy: userId,
+    creatorType: user[0].role, 
     description,
-    visibility: visibility || 'private',
+    thumbnailUrl: thumbnailUrl || '',
     mediaItems: mediaItems || [],
   });
 
   await playlist.save();
   log.info(`Playlist created: ${playlist._id}`);
-  return playlist.populate('mediaItems', 'title type thumbnailUrl');
+  return (await playlist.populate('mediaItems', 'title type thumbnailUrl')).populate('createdBy', 'username');
 };
 
-const getUserPlaylists = async (userId, queryParams) => {
-  const log = createRequestLogger({ userId });
+const getUserPlaylists = async (userId, queryParams, log) => {
+  //const log = createRequestLogger({ userId });
   log.info('Fetching user playlists');
 
-  const { visibility } = queryParams;
-  const query = { userId, isActive: true };
-  if (visibility) query.visibility = visibility;
+  const query = {
+    isActive: true,
+    $or: [
+      { createdBy: userId }, 
+      { 
+        creatorType: { $in: ['admin', 'artist'] }, 
+        visibility: 'public' 
+      }
+    ]
+  };
+
+  if (queryParams?.visibility) {
+    // Optionally filter final result by visibility
+    query.visibility = queryParams.visibility;
+  }
 
   const playlists = await Playlist.find(query)
     .populate('mediaItems', 'title type thumbnailUrl')
+    .populate('createdBy', 'username')
     .sort({ createdAt: -1 });
 
   return playlists;
 };
 
-const getPlaylistById = async (userId, playlistId) => {
-  const log = createRequestLogger({ userId });
+
+const getPlaylistById = async (userId, playlistId, log) => {
+  //const log = createRequestLogger({ userId });
   log.info(`Fetching playlist: ${playlistId}`);
 
   const playlist = await Playlist.findById(playlistId)
-    .populate('mediaItems', 'title type thumbnailUrl');
-  if (!playlist || playlist.userId.toString() !== userId.toString()) {
-    throw new Error('Playlist not found or unauthorized');
+    .populate('mediaItems', 'title type thumbnailUrl')
+    .populate('createdBy', 'username');
+
+  if (!playlist) {
+    throw new Error('Playlist not found');
+  }
+
+  const isOwner = playlist.createdBy._id.toString() === userId.toString();
+  const isPublicFromAdminOrArtist = (
+    ['admin', 'artist'].includes(playlist.creatorType) &&
+    playlist.visibility === 'public'
+  );
+
+  if (!isOwner && !isPublicFromAdminOrArtist) {
+    throw new Error('Unauthorized or playlist not found');
   }
 
   return playlist;
 };
+
 
 const updatePlaylist = async (userId, playlistId, updateData) => {
   const log = createRequestLogger({ userId });
@@ -80,7 +115,12 @@ const addMediaToPlaylist = async (userId, playlistId, mediaId) => {
   log.info(`Adding media ${mediaId} to playlist ${playlistId}`);
 
   const playlist = await Playlist.findById(playlistId);
-  if (!playlist || playlist.userId.toString() !== userId.toString()) {
+
+  if (
+    !playlist ||
+    playlist.creatorType !== 'user' ||
+    playlist.createdBy.toString() !== userId.toString()
+  ) {
     throw new Error('Playlist not found or unauthorized');
   }
 
@@ -94,41 +134,58 @@ const addMediaToPlaylist = async (userId, playlistId, mediaId) => {
     await playlist.save();
   }
 
-  return playlist.populate('mediaItems', 'title type thumbnailUrl');
+  return (await playlist.populate('mediaItems', 'title type thumbnailUrl')).populate('createdBy', 'username');
 };
+
 
 const removeMediaFromPlaylist = async (userId, playlistId, mediaId) => {
   const log = createRequestLogger({ userId });
   log.info(`Removing media ${mediaId} from playlist ${playlistId}`);
 
   const playlist = await Playlist.findById(playlistId);
-  if (!playlist || playlist.userId.toString() !== userId.toString()) {
+
+  if (
+    !playlist ||
+    playlist.creatorType !== 'user' ||
+    playlist.createdBy.toString() !== userId.toString()
+  ) {
     throw new Error('Playlist not found or unauthorized');
   }
 
-  const index = playlist.mediaItems.indexOf(mediaId);
+  const index = playlist.mediaItems.findIndex(
+    id => id.toString() === mediaId.toString()
+  );
+
   if (index === -1) {
     throw new Error('Media not found in playlist');
   }
 
   playlist.mediaItems.splice(index, 1);
   await playlist.save();
+
   return playlist.populate('mediaItems', 'title type thumbnailUrl');
 };
+
 
 const deletePlaylist = async (userId, playlistId) => {
   const log = createRequestLogger({ userId });
   log.info(`Deleting playlist: ${playlistId}`);
 
   const playlist = await Playlist.findById(playlistId);
-  if (!playlist || playlist.userId.toString() !== userId.toString()) {
+
+  if (
+    !playlist ||
+    playlist.creatorType !== 'user' ||
+    playlist.createdBy.toString() !== userId.toString()
+  ) {
     throw new Error('Playlist not found or unauthorized');
   }
 
   playlist.isActive = false;
   await playlist.save();
-  log.info(`Playlist deleted: ${playlistId}`);
+  log.info(`Playlist marked inactive (deleted): ${playlistId}`);
 };
+
 
 const updateWatchingHistory = async (userId, mediaId, { lastWatchedPosition, isCompleted }) => {
   const log = createRequestLogger({ userId });

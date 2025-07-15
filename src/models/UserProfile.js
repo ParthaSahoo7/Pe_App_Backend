@@ -26,7 +26,7 @@ const UserProfileSchema = new mongoose.Schema({
     },
     role: {
         type: String,
-        enum: ['user','admin','creator'],
+        enum: ['user','admin','artist'],
         default: 'user'
     },
     subscriptionId: {

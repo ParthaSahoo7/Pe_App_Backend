@@ -2,7 +2,7 @@ const { logger } = require('../config/logger');
 
 const createRequestLogger = (req) => {
   const logId = req.logId || '-';
-  const userId = req.user?.id || 'guest';
+  const userId = req.user?.userId || 'guest';
 
   return {
     info: (msg) => logger.info(msg, { logId, userId }),

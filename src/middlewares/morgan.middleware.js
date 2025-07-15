@@ -4,7 +4,7 @@ const { stream } = require('../config/logger');
 
 // Custom tokens
 morgan.token('log-id', (req) => req.logId || '-');
-morgan.token('user-id', (req) => req.user?.id || 'guest');
+morgan.token('user-id', (req) => req.user?.userId || 'guest');
 morgan.token('method', (req) => req.method);
 morgan.token('url', (req) => req.originalUrl);
 morgan.token('status', (req, res) => res.statusCode);

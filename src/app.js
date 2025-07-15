@@ -14,6 +14,8 @@ const artistRoutes = require('./modules/artist/artistRoutes');
 
 const { logger, stream } = require('./config/logger');
 const {morganMiddleware} = require('./middlewares/morgan.middleware')
+const assignLogId = require('./middlewares/assignLogId.middleware');
+const responseLogger = require('./middlewares/responseLogger.middleware');
 
 const app = express();
 
@@ -35,6 +37,8 @@ app.use(express.urlencoded({ extended: true }));
 
 // HTTP request logging
 app.use(morganMiddleware);
+app.use(assignLogId);
+app.use(responseLogger);
 
 // Routes
 app.use('/api/v1/auth', authRoutes);
