@@ -99,9 +99,14 @@ const updatePlaylist = async (userId, playlistId, updateData) => {
   log.info(`Updating playlist: ${playlistId}`);
 
   const playlist = await Playlist.findById(playlistId);
-  if (!playlist || playlist.userId.toString() !== userId.toString()) {
+  if (
+    !playlist ||
+    playlist.creatorType !== 'user' ||
+    playlist.createdBy.toString() !== userId.toString()
+  ) {
     throw new Error('Playlist not found or unauthorized');
   }
+
 
   Object.assign(playlist, updateData);
   await playlist.save();
