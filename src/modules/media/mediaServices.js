@@ -1,5 +1,25 @@
-const { v4: uuidv4 } = require('uuid');
-const {
+// const { v4: uuidv4 } = require('uuid');
+// const {
+//   S3Client,
+//   CreateMultipartUploadCommand,
+//   UploadPartCommand,
+//   CompleteMultipartUploadCommand,
+//   GetObjectCommand,
+//   DeleteObjectCommand,
+//   ListMultipartUploadsCommand,
+//   AbortMultipartUploadCommand,
+// } = require('@aws-sdk/client-s3');
+// const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
+// const {
+//   MediaConvertClient,
+//   CreateJobCommand,
+// } = require('@aws-sdk/client-mediaconvert');
+// const Media = require('../../models/Media');
+// const MediaVariant = require('../../models/MediaVariant');
+// const UserAuth = require('../../models/UserAuth');
+// const { createRequestLogger } = require('../../utils/requestLogger');
+import { v4 as uuidv4 } from 'uuid';
+import {
   S3Client,
   CreateMultipartUploadCommand,
   UploadPartCommand,
@@ -8,16 +28,13 @@ const {
   DeleteObjectCommand,
   ListMultipartUploadsCommand,
   AbortMultipartUploadCommand,
-} = require('@aws-sdk/client-s3');
-const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
-const {
-  MediaConvertClient,
-  CreateJobCommand,
-} = require('@aws-sdk/client-mediaconvert');
-const Media = require('../../models/Media');
-const MediaVariant = require('../../models/MediaVariant');
-const UserAuth = require('../../models/UserAuth');
-const { createRequestLogger } = require('../../utils/requestLogger');
+} from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { MediaConvertClient, CreateJobCommand } from '@aws-sdk/client-mediaconvert';
+import Media from '../../models/Media.js';
+import MediaVariant from '../../models/MediaVariant.js';
+import UserAuth from '../../models/UserAuth.js';
+import { createRequestLogger } from '../../utils/requestLogger.js';
 
 // Initialize S3 client (v3)
 const s3 = new S3Client({
@@ -568,7 +585,7 @@ const deleteMedia = async (userId, mediaId) => {
   return { message: 'Media deleted successfully' };
 };
 
-module.exports = {
+export default {
   initiateUpload,
   getPresignedUrls,
   completeUpload,

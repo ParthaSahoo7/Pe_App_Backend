@@ -1,4 +1,5 @@
-const jwt = require('jsonwebtoken');
+// const jwt = require('jsonwebtoken');
+import jwt from 'jsonwebtoken';
 
 // Replace this with your actual secret
 const JWT_SECRET = process.env.JWT_SECRET || 'your_jwt_secret';
@@ -21,4 +22,4 @@ function authorizeMiddleware(req, res, next) {
   }
 }
 
-module.exports = authorizeMiddleware;
+export default authorizeMiddleware;

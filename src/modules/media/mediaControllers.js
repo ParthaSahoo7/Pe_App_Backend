@@ -1,7 +1,11 @@
-const { validationResult } = require('express-validator');
-const mediaService = require('./mediaServices');
-const { successResponse, errorResponse } = require('../../utils/responseTemplate');
-const { createRequestLogger } = require('../../utils/requestLogger');
+// const { validationResult } = require('express-validator');
+// const mediaService = require('./mediaServices');
+// const { successResponse, errorResponse } = require('../../utils/responseTemplate');
+// const { createRequestLogger } = require('../../utils/requestLogger');
+import { validationResult } from 'express-validator';
+import mediaService from './mediaServices.js';
+import { successResponse, errorResponse } from '../../utils/responseTemplate.js';
+import { createRequestLogger } from '../../utils/requestLogger.js';
 
 const initiateUploadController = async (req, res) => {
   const log = createRequestLogger(req);
@@ -243,7 +247,7 @@ const deleteMediaController = async (req, res) => {
   }
 };
 
-module.exports = {
+export default{
   initiateUploadController,
   getPresignedUrlsController,
   completeUploadController,

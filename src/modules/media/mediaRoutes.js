@@ -1,7 +1,11 @@
-const express = require('express');
-const { check } = require('express-validator');
-const authorizeUser = require('../../middlewares/authorizeUser');
-const mediaController = require('./mediaControllers');
+// const express = require('express');
+// const { check } = require('express-validator');
+// const authorizeUser = require('../../middlewares/authorizeUser');
+// const mediaController = require('./mediaControllers');
+import express from 'express';
+import { check } from 'express-validator';
+import authorizeUser from '../../middlewares/authorizeUser.js';
+import mediaController from './mediaControllers.js';
 
 const router = express.Router();
 
@@ -96,4 +100,4 @@ router.delete(
   mediaController.deleteMediaController
 );
 
-module.exports = router;
+export default router;
