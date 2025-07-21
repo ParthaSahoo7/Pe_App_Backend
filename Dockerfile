@@ -15,7 +15,7 @@ COPY package*.json ./
 
 # Install dependencies
 # Using npm ci for faster, reliable, reproducible builds
-RUN npm install && \
+RUN npm ci && \
     npm cache clean --force
 
 # Copy the rest of the application code
@@ -29,7 +29,7 @@ RUN mkdir -p /app/public && \
 USER nodeuser
 
 # Expose the port the app runs on
-EXPOSE 3000
+EXPOSE 8000
 
 # Use node instead of nodemon for production
-CMD ["node", "index.js"]
+CMD ["node", "src/server.js"]
