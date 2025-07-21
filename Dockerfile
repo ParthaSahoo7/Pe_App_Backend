@@ -15,7 +15,7 @@ COPY package*.json ./
 
 # Install dependencies
 # Using npm ci for faster, reliable, reproducible builds
-RUN npm ci && \
+RUN npm install && \
     npm cache clean --force
 
 # Copy the rest of the application code
