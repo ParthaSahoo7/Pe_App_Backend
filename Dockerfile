@@ -13,7 +13,7 @@ RUN addgroup -g 1001 -S nodejs && \
 # This allows Docker to cache the npm install step if dependencies haven't changed
 COPY package*.json ./
 
-# Install dependencies
+## Install dependencies
 # Using npm ci for faster, reliable, reproducible builds
 RUN npm install && \
     npm cache clean --force
