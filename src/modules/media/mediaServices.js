@@ -89,7 +89,7 @@ const getPresignedUrls = async (userId, uploadId, key, partNumbers) => {
   }
 
   const urls = [];
-  for (const partNumber of partNumbers) {
+  for (let partNumber = 1; partNumber <= partNumbers; partNumber++) {
     const command = new UploadPartCommand({
       Bucket: process.env.AWS_S3_BUCKET,
       Key: key,
@@ -105,7 +105,7 @@ const getPresignedUrls = async (userId, uploadId, key, partNumbers) => {
   return urls;
 };
 
-const completeUpload = async (userId, { uploadId, key, duration, title, description, type, visibility, genres, tags, language, ageRating, parts }) => {
+const completeUpload = async (userId, { uploadId, key, title, description, type, genres, tags, ageRating, parts }) => {
   const log = createRequestLogger({ userId });
   log.info(`Completing multipart upload for key: ${key}`);
 
@@ -145,12 +145,9 @@ const completeUpload = async (userId, { uploadId, key, duration, title, descript
     title,
     description,
     type,
-    visibility: visibility || 'public',
     genres: genres || [],
     tags: tags || [],
-    language,
     ageRating,
-    duration,
     transcodingStatus: 'processing',
   });
 
@@ -585,6 +582,22 @@ const deleteMedia = async (userId, mediaId) => {
   return { message: 'Media deleted successfully' };
 };
 
+
+const uploadThumbnail = async (userId, mediaId, thumbnailUrl) => {
+  const log = createRequestLogger({ userId });
+  log.info(`Uploading thumbnail for mediaId: ${mediaId}`);
+
+  const media = await Media.findById(mediaId);
+  if (!media || media.uploadedBy.toString() !== userId.toString()) {
+    throw new Error('Media not found or unauthorized');
+  }
+
+  media.thumbnailUrl = thumbnailUrl;
+  await media.save();
+
+  return media;
+};
+
 export default {
   initiateUpload,
   getPresignedUrls,
@@ -596,4 +609,6 @@ export default {
   getMediaById,
   updateMedia,
   deleteMedia,
+  uploadThumbnail,
+  createMediaConvertJob,
 };

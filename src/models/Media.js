@@ -36,7 +36,7 @@ const MediaSchema = new Schema({
   visibility: {
     type: String,
     enum: ['public', 'private', 'unlisted'],
-    default: 'public',
+    default: 'private',
   },
   isPublished: { type: Boolean, default: false },
   isPremium: { type: Boolean, default: false },
