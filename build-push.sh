@@ -12,7 +12,7 @@ set -e
 
 # AWS Configuration (Optional - can also use command line arguments)
 DEFAULT_AWS_REGION="us-east-2"
-DEFAULT_AWS_PROFILE="pe"
+DEFAULT_AWS_PROFILE="pe-dev"
 
 # ECR Repository Configuration (Edit this for your project)
 DEFAULT_ECR_REPOSITORY_URL="042196391339.dkr.ecr.us-east-2.amazonaws.com/pe-dev-music-backend"  # e.g., "123456789012.dkr.ecr.us-east-2.amazonaws.com/smarttly-backend"
