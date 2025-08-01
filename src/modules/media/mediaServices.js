@@ -587,18 +587,60 @@ const deleteMedia = async (userId, mediaId) => {
 };
 
 
-const uploadThumbnail = async (userId, mediaId, thumbnailUrl) => {
+// const uploadThumbnail = async (userId, mediaId, thumbnailUrl) => {
+//   const log = createRequestLogger({ userId });
+//   log.info(`Uploading thumbnail for mediaId: ${mediaId}`);
+
+//   const media = await Media.findById(mediaId);
+//   if (!media || media.uploadedBy.toString() !== userId.toString()) {
+//     throw new Error('Media not found or unauthorized');
+//   }
+
+//   media.thumbnailUrl = thumbnailUrl;
+//   await media.save();
+
+//   return media;
+// };
+
+
+
+const initiateThumbnailUpload = async (userId, mediaId, { filename, contentType }) => {
   const log = createRequestLogger({ userId });
-  log.info(`Uploading thumbnail for mediaId: ${mediaId}`);
+  log.info(`Initiating thumbnail upload for mediaId: ${mediaId}, file: ${filename}`);
 
   const media = await Media.findById(mediaId);
   if (!media || media.uploadedBy.toString() !== userId.toString()) {
     throw new Error('Media not found or unauthorized');
   }
 
+  const key = `thumbnails/${userId}/${mediaId}/${uuidv4()}/${filename}`;
+
+  const command = new PutObjectCommand({
+    Bucket: process.env.AWS_S3_BUCKET,
+    Key: key,
+    ContentType: contentType,
+  });
+
+  const presignedUrl = await getSignedUrl(s3, command, { expiresIn: 3600 });
+  log.info(`Presigned URL generated for thumbnail upload: ${key}`);
+
+  return { presignedUrl, key };
+};
+
+const uploadThumbnail = async (userId, mediaId, key) => {
+  const log = createRequestLogger({ userId });
+  log.info(`Completing thumbnail upload for mediaId: ${mediaId}`);
+
+  const media = await Media.findById(mediaId);
+  if (!media || media.uploadedBy.toString() !== userId.toString()) {
+    throw new Error('Media not found or unauthorized');
+  }
+
+  const thumbnailUrl = `${process.env.AWS_S3_BUCKET_URL}/${key}`;
   media.thumbnailUrl = thumbnailUrl;
   await media.save();
 
+  log.info(`Thumbnail URL saved for mediaId: ${mediaId}`);
   return media;
 };
 
@@ -615,4 +657,5 @@ export default {
   deleteMedia,
   uploadThumbnail,
   getAllMediaVariant,
+  initiateThumbnailUpload,
 };
