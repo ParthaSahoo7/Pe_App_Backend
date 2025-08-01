@@ -18,9 +18,9 @@ DEFAULT_AWS_REGION="us-east-2"
 DEFAULT_AWS_PROFILE="pe-dev"
 
 # ECS Configuration (Edit these for your project)
-DEFAULT_CLUSTER_NAME="pe-dev-cluster"           # e.g., "smarttly-cluster"
-DEFAULT_SERVICE_NAME="pe-dev-web-backend-service"           # e.g., "smarttly-backend-service"
-DEFAULT_TASK_DEFINITION="pe-dev-web-backend"        # e.g., "smarttly-backend-service"
+DEFAULT_CLUSTER_NAME="pe-dev-shared"           # e.g., "smarttly-cluster"
+DEFAULT_SERVICE_NAME="pe-dev-shared-music-backend-service"           # e.g., "smarttly-backend-service"
+DEFAULT_TASK_DEFINITION="pe-dev-shared-music-backend"        # e.g., "smarttly-backend-service"
 DEFAULT_CONTAINER_NAME="backend"         # e.g., "smarttly-backend"
 
 # ECR Repository Configuration

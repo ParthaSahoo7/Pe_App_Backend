@@ -23,7 +23,7 @@ DEFAULT_APP_NAME="pe-dev-music-backend"
 DEFAULT_BUILD_CONTEXT="."
 
 # =============================================================================
-# QUICK USAGE EXAMPLES:
+# QUICK USAGE EXAMPLES::
 # =============================================================================
 # 
 # 1. First time setup: Edit the DEFAULT_* values above, then run:

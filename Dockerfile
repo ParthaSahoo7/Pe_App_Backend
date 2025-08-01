@@ -8,6 +8,8 @@ WORKDIR /app
 # Create a non-root user for security
 RUN addgroup -g 1001 -S nodejs && \
     adduser -S nodeuser -u 1001
+    
+RUN apk add --no-cache curl
 
 # Copy package.json and package-lock.json (if available) first
 # This allows Docker to cache the npm install step if dependencies haven't changed
