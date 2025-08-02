@@ -633,9 +633,9 @@ const uploadThumbnail = async (userId, mediaId, key) => {
   log.info(`Completing thumbnail upload for mediaId: ${mediaId}`);
 
   const media = await Media.findById(mediaId);
-  if (!media || media.uploadedBy.toString() !== userId.toString()) {
-    throw new Error('Media not found or unauthorized');
-  }
+  // if (!media || media.uploadedBy.toString() !== userId.toString()) {
+  //   throw new Error('Media not found or unauthorized');
+  // }
 
   const thumbnailUrl = `${process.env.AWS_S3_BUCKET_URL}/${key}`;
   media.thumbnailUrl = thumbnailUrl;
