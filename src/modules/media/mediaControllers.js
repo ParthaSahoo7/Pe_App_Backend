@@ -287,7 +287,7 @@ const abortUploadController = async (req, res) => {
     }
 
     const { uploadId, key } = req.body;
-    const userId = req.user._id;
+    const userId = req.user.userId;
 
     const result = await mediaService.abortUpload(userId, uploadId, key);
 
@@ -327,7 +327,7 @@ const getMediaAccessUrlController = async (req, res) => {
     }
 
     const { mediaId, variantResolution } = req.body;
-    const userId = req.user._id;
+    const userId = req.user.userId;
 
     const accessUrl = await mediaService.getMediaAccessUrl(
       userId,
@@ -463,7 +463,7 @@ const deleteMediaController = async (req, res) => {
   log.info(`Deleting media: ${req.params.id}`);
 
   try {
-    const userId = req.user._id;
+    const userId = req.user.userId;
     const result = await mediaService.deleteMedia(userId, req.params.id);
 
     return res
@@ -502,7 +502,7 @@ const deleteMediaController = async (req, res) => {
 //     }
 
 //     const { mediaId, thumbnailUrl } = req.body;
-//     const userId = req.user._id;
+//     const userId = req.user.userId;
 
 //     const result = await mediaService.uploadThumbnail(
 //       userId,
