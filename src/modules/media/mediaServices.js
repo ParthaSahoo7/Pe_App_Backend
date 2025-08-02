@@ -36,6 +36,8 @@ import Media from '../../models/Media.js';
 import MediaVariant from '../../models/MediaVariant.js';
 import UserAuth from '../../models/UserAuth.js';
 import { createRequestLogger } from '../../utils/requestLogger.js';
+import dotenv from 'dotenv';
+dotenv.config();
 
 // Initialize S3 client (v3)
 const s3 = new S3Client({
