@@ -201,7 +201,7 @@ const initiateThumbnailUploadController = async (req, res) => {
     }
 
     const { mediaId, filename, contentType } = req.body;
-    const userId = req.user._id;
+    const userId = req.user.userId;
 
     const { presignedUrl, key } = await mediaService.initiateThumbnailUpload(userId, mediaId, {
       filename,
