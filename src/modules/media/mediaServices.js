@@ -25,6 +25,7 @@ import {
   UploadPartCommand,
   CompleteMultipartUploadCommand,
   GetObjectCommand,
+  PutObjectCommand,
   DeleteObjectCommand,
   ListMultipartUploadsCommand,
   AbortMultipartUploadCommand,
