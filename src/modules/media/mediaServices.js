@@ -38,21 +38,13 @@ import { createRequestLogger } from '../../utils/requestLogger.js';
 
 // Initialize S3 client (v3)
 const s3 = new S3Client({
-  region: process.env.AWS_REGION,
-  credentials: {
-    accessKeyId: process.env.AWS_ACCESS_KEY_ID,
-    secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
-  },
+  region: process.env.AWS_REGION
 });
 
 // Initialize MediaConvert client (v3)
 const mediaConvert = new MediaConvertClient({
   region: process.env.AWS_REGION,
-  endpoint: process.env.AWS_MEDIACONVERT_ENDPOINT,
-  credentials: {
-    accessKeyId: process.env.AWS_ACCESS_KEY_ID,
-    secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
-  },
+  endpoint: process.env.AWS_MEDIACONVERT_ENDPOINT
 });
 
 const initiateUpload = async (userId, { filename, contentType }) => {
