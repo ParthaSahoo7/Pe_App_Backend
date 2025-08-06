@@ -640,6 +640,8 @@ const uploadThumbnail = async (userId, mediaId, key) => {
   // }
 
   const thumbnailUrl = `${process.env.AWS_S3_BUCKET_URL}/${key}`;
+  console.log(`Thumbnail URL: ${thumbnailUrl}`);
+  console.log("BUCKET URL:", process.env.AWS_S3_BUCKET_URL);
   media.thumbnailUrl = thumbnailUrl;
   await media.save();
 
