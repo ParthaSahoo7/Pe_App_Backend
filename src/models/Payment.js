@@ -24,7 +24,7 @@ const PaymentSchema = new mongoose.Schema({
     },
     subscriptionId: {
         type: mongoose.Schema.Types.ObjectId,
-        ref: 'Subscription',
+        ref: 'UserSubscription', // Changed to reference UserSubscription
         required: function () { return this.type === 'subscription'; }
     },
     orderId: {
@@ -50,6 +50,15 @@ const PaymentSchema = new mongoose.Schema({
     paymentMethod: {
         type: String,
         required: true
+    },
+    refundStatus: {
+        type: String,
+        enum: ['none', 'requested', 'succeeded', 'failed'],
+        default: 'none'
+    },
+    stripeRefundId: {
+        type: String,
+        index: true
     },
     createdAt: {
         type: Date,

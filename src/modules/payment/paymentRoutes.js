@@ -8,11 +8,7 @@ const router = express.Router();
 router.post(
     '/subscription',
     [
-        check('plan', 'Plan must be free, premium, or premium+')
-            .isIn(['free', 'premium', 'premium+']),
-        check('stripePriceId', 'Stripe Price ID is required').notEmpty(),
-        check('email', 'Valid email is required').isEmail(),
-        check('name', 'Name is required').notEmpty()
+        check('subscriptionId', 'Valid Subscription ID is required').isMongoId()
     ],
     authorizeUser,
     paymentController.initiateSubscriptionPayment
@@ -21,13 +17,8 @@ router.post(
 router.post(
     '/merchandise',
     [
-        check('items', 'Items array is required').isArray({ min: 1 }),
-        check('items.*.productId', 'Product ID is required').notEmpty(),
-        check('items.*.name', 'Product name is required').notEmpty(),
-        check('items.*.quantity', 'Quantity must be a positive integer').isInt({ min: 1 }),
-        check('items.*.price', 'Price must be a positive number').isFloat({ min: 0 }),
-        check('totalAmount', 'Total amount must be a positive number').isFloat({ min: 0 }),
-        check('currency', 'Currency must be valid').optional().isIn(['usd', 'eur', 'gbp', 'inr'])
+        check('orderId', 'Valid Order ID is required').isMongoId(),
+        check('paymentMethodType', 'Valid payment method type is required').isIn(['card', 'apple_pay', 'google_pay', 'paypal', 'sepa_debit', 'ideal', 'klarna', 'afterpay_clearpay'])
     ],
     authorizeUser,
     paymentController.initiateMerchandisePayment
@@ -44,6 +35,13 @@ router.get(
     [check('paymentId', 'Valid payment ID is required').isMongoId()],
     authorizeUser,
     paymentController.getTransaction
+);
+
+router.post(
+    '/refund/:paymentId',
+    [check('paymentId', 'Valid payment ID is required').isMongoId()],
+    authorizeUser,
+    paymentController.initiateRefund
 );
 
 export default router;
