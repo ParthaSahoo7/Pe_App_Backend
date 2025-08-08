@@ -200,6 +200,7 @@ const createPayment = async ({ userId, orderId, paymentMethodType }, log) => {
 //     }
 // };
 
+
 const initiateSubscriptionPayment = async (userId, subscriptionData, log) => {
     log.info('Initiating new subscription payment', { userId, subscriptionData });
 
@@ -258,8 +259,8 @@ const initiateSubscriptionPayment = async (userId, subscriptionData, log) => {
                         });
                     }
                 }
-                existingSubscription.status = 'canceled';
-                existingSubscription.paymentStatus = 'canceled';
+                existingSubscription.status = 'cancelled';
+                existingSubscription.paymentStatus = 'failed';
                 await existingSubscription.save();
                 log.info('Marked pending subscription as canceled', {
                     subscriptionId: existingSubscription._id
@@ -267,7 +268,7 @@ const initiateSubscriptionPayment = async (userId, subscriptionData, log) => {
             } else if (existingSubscription.status === 'active' && existingSubscription.paymentStatus === 'succeeded') {
                 if (existingPlan.name === 'Free') {
                     // Cancel free plan subscription
-                    existingSubscription.status = 'canceled';
+                    existingSubscription.status = 'cancelled';
                     existingSubscription.paymentStatus = 'none';
                     await existingSubscription.save();
                     log.info('Canceled free plan subscription for upgrade', {
@@ -464,164 +465,88 @@ const handleWebhook = async (payload, signature, log) => {
             process.env.STRIPE_WEBHOOK_SECRET
         );
 
-        let payment;
-        let userSubscription;
-
-        switch (event.type) {
-            case 'invoice.payment_succeeded':
-                const invoice = event.data.object;
-                payment = await Payment.findOne({ stripeSubscriptionId: invoice.subscription, status: 'pending' });
-                if (!payment) {
-                    log.warn('Payment not found for subscription invoice', { subscriptionId: invoice.subscription });
-                    throw new Error('Payment not found.');
-                }
-
-                // Update payment
-                payment.status = 'succeeded';
-                await payment.save();
-
-                // Update subscription to active
-                userSubscription = await UserSubscription.findById(payment.subscriptionId);
-                if (!userSubscription) {
-                    log.warn('Subscription not found for payment', { subscriptionId: payment.subscriptionId });
-                    throw new Error('Subscription not found.');
-                }
-                userSubscription.status = 'active';
-                userSubscription.paymentStatus = 'succeeded';
-                await userSubscription.save();
-
-                log.info('Subscription payment succeeded and activated', {
-                    paymentId: payment._id,
-                    subscriptionId: userSubscription._id
-                });
-                break;
-
-            case 'invoice.payment_failed':
-                const failedInvoice = event.data.object;
-                payment = await Payment.findOne({ stripeSubscriptionId: failedInvoice.subscription, status: 'pending' });
-                if (!payment) {
-                    log.warn('Payment not found for failed subscription invoice', { subscriptionId: failedInvoice.subscription });
-                    throw new Error('Payment not found.');
-                }
-
-                // Update payment
-                payment.status = 'failed';
-                await payment.save();
-
-                // Mark subscription as failed (not cancelled, to allow retries)
-                userSubscription = await UserSubscription.findById(payment.subscriptionId);
-                if (userSubscription) {
-                    userSubscription.status = 'failed';
-                    userSubscription.paymentStatus = 'failed';
-                    await userSubscription.save();
-                    log.info('Subscription marked as failed due to payment failure', {
-                        subscriptionId: userSubscription._id
+        if (event.type === 'payment_intent.succeeded') {
+            const paymentIntent = event.data.object;
+            const payment = await Payment.findOneAndUpdate(
+                { stripePaymentIntentId: paymentIntent.id },
+                { status: 'succeeded' },
+                { new: true }
+            );
+            if (!payment) {
+                log.warn('Payment not found for PaymentIntent', { paymentIntentId: paymentIntent.id });
+                throw new Error('Payment not found.');
+            }
+            if (payment.type === 'merchandise') {
+                await Order.findByIdAndUpdate(payment.orderId, { status: 'completed' });
+            } else if (payment.type === 'subscription') {
+                await UserSubscription.findByIdAndUpdate(payment.subscriptionId, { paymentStatus: 'completed' });
+            }
+            log.info('Payment succeeded', { paymentId: payment._id });
+        } else if (event.type === 'payment_intent.payment_failed') {
+            const paymentIntent = event.data.object;
+            const payment = await Payment.findOneAndUpdate(
+                { stripePaymentIntentId: paymentIntent.id },
+                { status: 'failed' },
+                { new: true }
+            );
+            if (!payment) {
+                log.warn('Payment not found for PaymentIntent', { paymentIntentId: paymentIntent.id });
+                throw new Error('Payment not found.');
+            }
+            if (payment.type === 'subscription') {
+                await UserSubscription.findByIdAndUpdate(payment.subscriptionId, { paymentStatus: 'failed', status: 'cancelled' });
+            } else if (payment.type === 'merchandise') {
+                await Order.findByIdAndUpdate(payment.orderId, { status: 'cancelled' });
+                const order = await Order.findById(payment.orderId);
+                for (const item of order.items) {
+                    await Product.findByIdAndUpdate(item.product, {
+                        $inc: { stock: item.quantity }
                     });
                 }
-                break;
-
-            case 'payment_intent.succeeded':
-                const paymentIntent = event.data.object;
-                payment = await Payment.findOne({ stripePaymentIntentId: paymentIntent.id, status: 'pending' });
-                if (!payment) {
-                    log.warn('Payment not found for PaymentIntent', { paymentIntentId: paymentIntent.id });
-                    throw new Error('Payment not found.');
+            }
+            log.info('Payment failed', { paymentIntentId: paymentIntent.id });
+        } else if (event.type === 'invoice.payment_succeeded') {
+            const invoice = event.data.object;
+            const payment = await Payment.findOneAndUpdate(
+                { stripeSubscriptionId: invoice.subscription },
+                { status: 'succeeded' },
+                { new: true }
+            );
+            if (!payment) {
+                log.warn('Payment not found for subscription invoice', { subscriptionId: invoice.subscription });
+                throw new Error('Payment not found.');
+            }
+            await UserSubscription.findByIdAndUpdate(payment.subscriptionId, { paymentStatus: 'completed' });
+            log.info('Subscription invoice payment succeeded', { paymentId: payment._id });
+        } else if (event.type === 'charge.refunded') {
+            const charge = event.data.object;
+            const payment = await Payment.findOneAndUpdate(
+                { stripePaymentIntentId: charge.payment_intent },
+                { 
+                    refundStatus: 'succeeded',
+                    stripeRefundId: charge.id
+                },
+                { new: true }
+            );
+            if (!payment) {
+                log.warn('Payment not found for refund', { paymentIntentId: charge.payment_intent });
+                throw new Error('Payment not found.');
+            }
+            if (payment.type === 'merchandise') {
+                await Order.findByIdAndUpdate(payment.orderId, { status: 'cancelled' });
+                const order = await Order.findById(payment.orderId);
+                for (const item of order.items) {
+                    await Product.findByIdAndUpdate(item.product, {
+                        $inc: { stock: item.quantity }
+                    });
                 }
-
-                // Update payment
-                payment.status = 'succeeded';
-                await payment.save();
-
-                // Handle merchandise or non-subscription payments
-                if (payment.type === 'merchandise') {
-                    await Order.findByIdAndUpdate(payment.orderId, { status: 'completed' });
-                    log.info('Merchandise payment succeeded', { paymentId: payment._id, orderId: payment.orderId });
-                } else if (payment.type === 'subscription') {
-                    // Only update subscription if not already handled by invoice.payment_succeeded
-                    userSubscription = await UserSubscription.findById(payment.subscriptionId);
-                    if (userSubscription && userSubscription.status !== 'active') {
-                        userSubscription.status = 'active';
-                        userSubscription.paymentStatus = 'succeeded';
-                        await userSubscription.save();
-                        log.info('Subscription activated via payment intent', {
-                            paymentId: payment._id,
-                            subscriptionId: userSubscription._id
-                        });
-                    }
-                }
-                break;
-
-            case 'payment_intent.payment_failed':
-                const failedPaymentIntent = event.data.object;
-                payment = await Payment.findOne({ stripePaymentIntentId: failedPaymentIntent.id, status: 'pending' });
-                if (!payment) {
-                    log.warn('Payment not found for failed PaymentIntent', { paymentIntentId: failedPaymentIntent.id });
-                    throw new Error('Payment not found.');
-                }
-
-                // Update payment
-                payment.status = 'failed';
-                await payment.save();
-
-                // Handle subscription or merchandise
-                if (payment.type === 'subscription') {
-                    userSubscription = await UserSubscription.findById(payment.subscriptionId);
-                    if (userSubscription) {
-                        userSubscription.status = 'failed';
-                        userSubscription.paymentStatus = 'failed';
-                        await userSubscription.save();
-                        log.info('Subscription marked as failed due to payment intent failure', {
-                            subscriptionId: userSubscription._id
-                        });
-                    }
-                } else if (payment.type === 'merchandise') {
-                    await Order.findByIdAndUpdate(payment.orderId, { status: 'cancelled' });
-                    const order = await Order.findById(payment.orderId);
-                    for (const item of order.items) {
-                        await Product.findByIdAndUpdate(item.product, {
-                            $inc: { stock: item.quantity }
-                        });
-                    }
-                    log.info('Merchandise order cancelled due to payment failure', { orderId: payment.orderId });
-                }
-                break;
-
-            case 'charge.refunded':
-                const charge = event.data.object;
-                payment = await Payment.findOne({ stripePaymentIntentId: charge.payment_intent });
-                if (!payment) {
-                    log.warn('Payment not found for refund', { paymentIntentId: charge.payment_intent });
-                    throw new Error('Payment not found.');
-                }
-
-                // Update payment
-                payment.refundStatus = 'succeeded';
-                payment.stripeRefundId = charge.id;
-                await payment.save();
-
-                // Handle subscription or merchandise
-                if (payment.type === 'subscription') {
-                    userSubscription = await UserSubscription.findById(payment.subscriptionId);
-                    if (userSubscription) {
-                        userSubscription.status = 'cancelled';
-                        userSubscription.paymentStatus = 'none';
-                        await userSubscription.save();
-                        log.info('Subscription cancelled due to refund', { subscriptionId: userSubscription._id });
-                    }
-                } else if (payment.type === 'merchandise') {
-                    await Order.findByIdAndUpdate(payment.orderId, { status: 'cancelled' });
-                    const order = await Order.findById(payment.orderId);
-                    for (const item of order.items) {
-                        await Product.findByIdAndUpdate(item.product, {
-                            $inc: { stock: item.quantity }
-                        });
-                    }
-                    log.info('Merchandise order cancelled due to refund', { orderId: payment.orderId });
-                }
-                break;
-
-            default:
-                log.info('Unhandled webhook event', { eventType: event.type });
+            } else if (payment.type === 'subscription') {
+                await UserSubscription.findByIdAndUpdate(payment.subscriptionId, { 
+                    status: 'cancelled',
+                    paymentStatus: 'none'
+                });
+            }
+            log.info('Refund processed', { paymentId: payment._id, refundId: charge.id });
         }
 
         log.info('Webhook handled successfully', { eventType: event.type });

@@ -30,6 +30,7 @@ import artistRoutes from './modules/artist/artistRoutes.js';
 import storeRoutes from './modules/store/storeRoutes.js';
 import addressRoutes from './modules/address/addressRoutes.js';
 import paymentRoutes from './modules/payment/paymentRoutes.js';
+import subscriptionRoutes from './modules/subscription/subscriptionRoutes.js';
 import { logger, stream as morganStream } from './config/logger.js';
 import morganMiddleware from './middlewares/morgan.middleware.js';
 import assignLogId from './middlewares/assignLogId.middleware.js';
@@ -68,6 +69,7 @@ app.use('/api/v1/artist', artistRoutes);
 app.use('/api/v1/store', storeRoutes);
 app.use('/api/v1/address', addressRoutes);
 app.use('/api/v1/payment', paymentRoutes);
+app.use('/api/v1/subscription', subscriptionRoutes);
 
 app.get('/api/health', async (req, res) => {
   let dbStatus = 'disconnected';

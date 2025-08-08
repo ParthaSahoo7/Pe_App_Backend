@@ -1,4 +1,4 @@
-import Subscription from "../../models/Subscription";
+import Subscription from "../../models/Subscription.js";
 
 const getAllSubscriptions = async (log) => {
     log.info('Fetching all subscriptions from the database');
