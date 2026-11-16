@@ -2,6 +2,14 @@ import mongoose from 'mongoose';
 const { Schema } = mongoose;
 
 const SubscriptionSchema = new Schema({
+    planLevel: { type: Number, default: 0 },
+    capabilities: {
+      musicStream: { type: Boolean, default: false }, movieStream: { type: Boolean, default: false },
+      audioDownload: { type: Boolean, default: false }, videoDownload: { type: Boolean, default: false },
+      maxVideoHeight: { type: Number, default: 480 },
+    },
+    appleProductId: String,
+    googleProductId: String,
     name: {
         type: String,
         required: true,
@@ -40,7 +48,7 @@ const SubscriptionSchema = new Schema({
     },
     stripePriceId: {
         type: String,
-        required: function() { return this.name !== 'Free'; }
+        required: false
     }
 }, { timestamps: true });
 

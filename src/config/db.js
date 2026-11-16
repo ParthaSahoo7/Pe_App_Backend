@@ -13,7 +13,7 @@ const connectDB = async () => {
   }
 
   try {
-    await mongoose.connect(MONGO_URI);
+    await mongoose.connect(MONGO_URI, { autoIndex: process.env.NODE_ENV !== 'production' });
 
     logger.info('MongoDB connected successfully');
   } catch (error) {

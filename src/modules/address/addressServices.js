@@ -1,7 +1,10 @@
 import Address from './../../models/Address.js';
 import { successResponse, errorResponse } from '../../utils/responseTemplate.js';
 
+const allowedAddress = data => Object.fromEntries(['street','street2','landmark','deliveryInstructions','city','state','postalCode','country','isDefault','name','phoneNumber'].filter(k=>data[k]!==undefined).map(k=>[k,data[k]]));
+
 const addAddress = async (userId, addressData, log) => {
+    addressData = allowedAddress(addressData);
     log.info('Adding new address', { userId, addressData });
 
     try {
@@ -44,6 +47,7 @@ const getAddresses = async (userId, isDeleted = false, log) => {
 };
 
 const updateAddress = async (userId, addressId, addressData, log) => {
+    addressData = allowedAddress(addressData);
     log.info('Updating address', { userId, addressId, addressData });
     try {
         // If updating to set as default, clear other defaults
@@ -56,8 +60,8 @@ const updateAddress = async (userId, addressId, addressData, log) => {
 
         const address = await Address.findOneAndUpdate(
             { _id: addressId, user: userId },
-            addressData,
-            { new: true }
+            { $set: addressData },
+            { new: true, runValidators: true }
         );
         if (!address) {
             log.warn('Address not found or does not belong to user', { addressId, userId });

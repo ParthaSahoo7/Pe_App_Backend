@@ -2,9 +2,7 @@
 # Stages: test (all branches), build-push (env branches), deploy (manual, env branches)
 workflow:
   rules:
-    - if: '$CI_COMMIT_REF_NAME =~ /^dev|test|prod$/'
-      when: always
-    - when: never
+    - when: always
 
 .build_env_setup: &build_env_setup
   - |
@@ -51,9 +49,9 @@ stages:
 #     - if: '$CI_COMMIT_REF_NAME =~ /^(dev|test|prod)$/'
 
 # Test stage - runs on all branches
-.test:
+test:
   stage: test
-  image: node:22-alpine
+  image: node:22-bookworm
   cache:
     key: 
       files:
@@ -61,14 +59,17 @@ stages:
     paths:
       - node_modules/
   before_script:
-    - npm install --include=dev
+    - npm ci --include=dev
   script:
     - echo "Running tests on branch $CI_COMMIT_REF_NAME"
-    - npm run test -- --coverage --ci --watchAll=false --passWithNoTests --verbose || true
+    - npm run check
+    - npm test
   # Runs on all branches - no rules restriction
 
 # Build and Push stage - only for environment branches (dev, test, prod)
 build-push:
+  rules:
+    - if: '$CI_COMMIT_REF_NAME =~ /^(dev|test|prod)$/'
   stage: build-push
   image: docker:24.0.5
   services:
@@ -128,6 +129,9 @@ build-push:
 
 # Deploy stage - manual deployment for environment branches only
 deploy:
+  rules:
+    - if: '$CI_COMMIT_REF_NAME =~ /^(dev|test|prod)$/'
+      when: manual
   stage: deploy
   #image: amazon/aws-cli:latest
   image: python:3.10-alpine

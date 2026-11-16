@@ -9,7 +9,7 @@
 // const artistController = require('./artistController');
 import express from 'express';
 import { check } from 'express-validator';
-import authorizeUser from '../../middlewares/authorizeUser.js';
+import authorizeUser, {requireRole} from '../../middlewares/authorizeUser.js';
 import artistController from './artistController.js';
 
 const router = express.Router();
@@ -24,7 +24,7 @@ router.get(
 // Create an artist
 router.post(
   '/',
-  authorizeUser,
+  authorizeUser, requireRole('admin'),
   [
     check('name', 'Artist name is required').notEmpty().isString(),
     check('bio', 'Bio must be a string').optional().isString(),
@@ -47,7 +47,7 @@ router.get(
 // Update artist
 router.put(
   '/:id',
-  authorizeUser,
+  authorizeUser, requireRole('admin'),
   [
     check('id', 'Valid artist ID is required').isMongoId(),
     check('name', 'Artist name must be a string').optional().isString(),
@@ -62,7 +62,7 @@ router.put(
 // Delete artist
 router.delete(
   '/:id',
-  authorizeUser,
+  authorizeUser, requireRole('admin'),
   [
     check('id', 'Valid artist ID is required').isMongoId(),
   ],
@@ -79,7 +79,7 @@ router.post(
   artistController.followArtist
 );
 
-router.use(
+router.post(
   '/:id/unfollow',
   authorizeUser,
   [

@@ -1,17 +1,18 @@
+import approvedUploader from '../../middlewares/approvedUploader.js';
 // const express = require('express');
 // const { check } = require('express-validator');
 // const authorizeUser = require('../../middlewares/authorizeUser');
 // const mediaController = require('./mediaControllers');
 import express from 'express';
 import { check } from 'express-validator';
-import authorizeUser from '../../middlewares/authorizeUser.js';
+import authorizeUser, { requireRole } from '../../middlewares/authorizeUser.js';
 import mediaController from './mediaControllers.js';
 
 const router = express.Router();
 
 router.post(
   '/initiate-upload', 
-  authorizeUser,
+  authorizeUser, requireRole('admin', 'artist'), approvedUploader,
   [
     check('filename', 'Filename is required').notEmpty(),
     check('contentType', 'Content Type is required').notEmpty(),
@@ -22,7 +23,7 @@ router.post(
 // Initiate thumbnail upload to get presigned URL
 router.post(
   '/initiate-thumbnail-upload',
-  authorizeUser,
+  authorizeUser, requireRole('admin'),
   [
     check('mediaId', 'Media ID is required').isMongoId(),
     check('filename', 'Filename is required').notEmpty(),
@@ -34,7 +35,7 @@ router.post(
 // Complete thumbnail upload
 router.post(
   '/thumbnail-upload',
-  authorizeUser,
+  authorizeUser, requireRole('admin'),
   [
     check('mediaId', 'Media ID is required').isMongoId(),
     check('key', 'S3 key is required').notEmpty(),
@@ -44,11 +45,11 @@ router.post(
 
 router.post(
   '/presigned-urls',
-  authorizeUser,
+  authorizeUser, requireRole('admin', 'artist'), approvedUploader,
   [
     check('uploadId', 'Upload ID is required').notEmpty(),
     check('key', 'S3 key is required').notEmpty(),
-    check('partNumbers', 'Part numbers must be an integers').notEmpty()
+    check('partNumbers', 'Part count must be 1-10000').isInt({ min: 1, max: 10000 }).toInt()
 
   ],
   mediaController.getPresignedUrlsController
@@ -56,7 +57,7 @@ router.post(
 
 router.post(
   '/complete-upload',
-  authorizeUser,
+  authorizeUser, requireRole('admin', 'artist'), approvedUploader,
   [
     check('uploadId', 'Upload ID is required').notEmpty(),
     check('key', 'S3 key is required').notEmpty(),
@@ -69,7 +70,7 @@ router.post(
 
 router.post(
   '/abort-upload',
-  authorizeUser,
+  authorizeUser, requireRole('admin', 'artist'), approvedUploader,
   [
     check('uploadId', 'Upload ID is required').notEmpty(),
     check('key', 'S3 key is required').notEmpty(),
@@ -102,7 +103,8 @@ router.get(
 
 router.put(
   '/:id',
-  authorizeUser,
+  authorizeUser, requireRole('admin'),
+  (req,res)=>res.status(409).json({message:'Use the studio review and publishing routes for content changes.'}),
   [
     check('id', 'Valid media ID is required').isMongoId(),
     check('title', 'Title must be a string').optional().isString(),
@@ -116,14 +118,15 @@ router.put(
 
 router.delete(
   '/:id',
-  authorizeUser,
+  authorizeUser, requireRole('admin'),
+  (req,res)=>res.status(409).json({message:'Use the studio review and publishing routes for content changes.'}),
   [check('id', 'Valid mediaId is required').isMongoId()],
   mediaController.deleteMediaController
 );
 
 router.post(
   '/thumbnail-upload',
-  authorizeUser,
+  authorizeUser, requireRole('admin'),
   [
     check('mediaId', 'Media ID is required').isMongoId(),
     check('thumbnailUrl', 'Thumbnail URL is required').notEmpty(),

@@ -203,7 +203,7 @@ const updateWatchingHistory = async (req, res) => {
     }
 
     const { mediaId, lastWatchedPosition, isCompleted } = req.body;
-    const userId = req.user._id;
+    const userId = req.user.userId;
 
     const history = await mediaLibraryService.updateWatchingHistory(userId, mediaId, { lastWatchedPosition, isCompleted });
 
@@ -221,7 +221,7 @@ const getWatchingHistory = async (req, res) => {
   log.info('Fetching watching history');
 
   try {
-    const userId = req.user._id;
+    const userId = req.user.userId;
     const history = await mediaLibraryService.getWatchingHistory(userId);
 
     return res.status(200).json(successResponse(history, 'Watching history retrieved successfully'));

@@ -3,7 +3,7 @@ import Subscription from "../../models/Subscription.js";
 const getAllSubscriptions = async (log) => {
     log.info('Fetching all subscriptions from the database');
     try {
-        const subscriptions = await Subscription.find().lean();
+        const subscriptions = await Subscription.find({ isActive: true }).lean();
         log.info(`Fetched ${subscriptions.length} subscriptions successfully`);
         return subscriptions;
     } catch (error) {

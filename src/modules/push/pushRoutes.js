@@ -1,0 +1,26 @@
+import mongoose from 'mongoose';
+import express from 'express';
+import authorizeUser from '../../middlewares/authorizeUser.js';
+import Device from '../../models/PushDevice.js';
+import Preferences from '../../models/ExperiencePreferences.js';
+import {httpError} from '../../utils/security.js';
+const router=express.Router();router.use(authorizeUser);
+const action=fn=>(req,res,next)=>Promise.resolve(fn(req,res)).catch(next);
+const validInstallation=value=>typeof value==='string'&&/^[a-zA-Z0-9_-]{16,100}$/.test(value);
+router.get('/settings',action(async(req,res)=>{const prefs=await Preferences.findOne({userId:req.user.userId}).lean();res.json({data:{configured:process.env.PUSH_ENABLED==='true',releases:prefs?.releaseNotifications===true,orders:prefs?.orderNotifications===true}});}));
+router.patch('/settings',action(async(req,res)=>{
+ const patch={};for(const [name,key] of [['releases','releaseNotifications'],['orders','orderNotifications']])if(req.body[name]!==undefined){if(typeof req.body[name]!=='boolean')throw httpError(400,'Choose a notification preference.');patch[key]=req.body[name];}
+ await Preferences.updateOne({userId:req.user.userId},{$set:patch},{upsert:true});res.json({data:{saved:true}});
+}));
+router.put('/devices',action(async(req,res)=>{
+ if(process.env.PUSH_ENABLED!=='true')throw httpError(503,'Push notifications are not configured yet.');
+ const {installationId,token}=req.body;if(!validInstallation(installationId)||typeof token!=='string'||! /^(ExponentPushToken|ExpoPushToken)\[[a-zA-Z0-9_-]{10,200}\]$/.test(token))throw httpError(400,'Invalid push registration.');
+ // The token belongs to one installation/account at a time.
+ await mongoose.connection.transaction(async session=>{
+  await Device.deleteMany({$or:[{userId:req.user.userId,installationId},{token}]}).session(session);
+  await Device.create([{userId:req.user.userId,installationId,token,expiresAt:new Date(Date.now()+30*86400000)}],{session});
+ });
+ res.json({data:{registered:true}});
+}));
+router.delete('/devices/:installationId',action(async(req,res)=>{if(!validInstallation(req.params.installationId))throw httpError(400,'Invalid installation.');await Device.deleteMany({userId:req.user.userId,installationId:req.params.installationId});res.json({data:{removed:true}});}));
+export default router;

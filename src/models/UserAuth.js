@@ -7,6 +7,8 @@ import argon2 from 'argon2';
 
 const UserAuthSchema = new mongoose.Schema(
   {
+    billingAccountId: { type: String, unique: true, sparse: true },
+    tokenVersion: { type: Number, default: 0 },
     username: {
       type: String,
       unique: true,

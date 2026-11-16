@@ -1,3 +1,4 @@
+import { createOpaqueToken, httpError } from '../../utils/security.js';
 // const UserAuth = require('../../models/UserAuth');
 // const UserProfile = require('../../models/UserProfile');
 // const PasswordVerificationToken = require('../../models/PasswordResetToken')
@@ -28,12 +29,13 @@ const savePasswordVerificationToken = async (userId, token) => {
 };
 
 const registerUser = async (userData) => {
-    const user = new UserAuth(userData);
+    const user = new UserAuth(Object.fromEntries(['username','email','password','firstName','lastName','countryCode','phoneNumber'].filter(key=>userData[key]!==undefined).map(key=>[key,userData[key]])));
     await user.save();
 
     const profile = new UserProfile({ userId: user._id });
     await profile.save();
 
+    if (user.isBan || user.isDeactivated || user.isDeleted) throw httpError(403, 'Account unavailable.');
     return user;
 };
 
@@ -48,104 +50,12 @@ const loginUser = async ({ email, password }) => {
     if (!user.isEmailVerified) {
         throw new Error('Email not verified');
     }
+    if (user.isBan || user.isDeactivated || user.isDeleted) throw httpError(403, 'Account unavailable.');
     return user;
-};
-
-const forgotPassword = async (email) => {
-    const user = await UserAuth.findOne({ email, isDeleted: false });
-    if (!user) {
-        throw new Error('User not found');
-    }
-    const resetToken = generate6DigitToken();
-    await savePasswordVerificationToken(user.id, resetToken);
-
-    return { user, resetToken };
-};
-
-const resetPassword = async (email, newPassword) => {
-    const user = await UserAuth.findOne({ email });
-    if (!user) {
-        throw new Error('User not found');
-    }
-
-    user.password = newPassword;
-
-    await user.save();
-    return user;
-};
-
-
-const sendEmailOTP = async (email) => {
-    const user = await UserAuth.findOne({ email, isDeleted: false });
-    if (!user) {
-        throw new Error('User not found');
-    }
-    if (user.isEmailVerified) {
-        throw new Error('Email already verified');
-    }
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    const token = jwt.sign(
-        { userId: user._id, otp },
-        process.env.JWT_SECRET_KEY,
-        { expiresIn: '10m' }
-    );
-    return { user, token, otp };
-};
-
-const verifyEmailOTP = async (userId, otp, token) => {
-    const user = await UserAuth.findById(userId);
-    if (!user) {
-        throw new Error('User not found');
-    }
-    try {
-        const decoded = jwt.verify(token, process.env.JWT_SECRET_KEY);
-        if (decoded.otp !== otp) {
-            throw new Error('Invalid OTP');
-        }
-        user.isEmailVerified = true;
-        await user.save();
-        return user;
-    } catch (error) {
-        throw new Error('Invalid or expired OTP');
-    }
-};
-
-const sendPhoneOTP = async (countryCode, phoneNumber) => {
-    const user = await UserAuth.findOne({ countryCode, phoneNumber, isDeleted: false });
-    if (!user) {
-        throw new Error('User not found');
-    }
-    if (user.isPhoneVerified) {
-        throw new Error('Phone already verified');
-    }
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    const token = jwt.sign(
-        { userId: user._id, otp },
-        process.env.JWT_SECRET_KEY,
-        { expiresIn: '10m' }
-    );
-    return { user, token, otp };
-};
-
-const verifyPhoneOTP = async (userId, otp, token) => {
-    const user = await UserAuth.findById(userId);
-    if (!user) {
-        throw new Error('User not found');
-    }
-    try {
-        const decoded = jwt.verify(token, process.env.JWT_SECRET_KEY);
-        if (decoded.otp !== otp) {
-            throw new Error('Invalid OTP');
-        }
-        user.isPhoneVerified = true;
-        await user.save();
-        return user;
-    } catch (error) {
-        throw new Error('Invalid or expired OTP');
-    }
 };
 
 const googleAuth = async (googleProfile) => {
+    if (!googleProfile.email || googleProfile.email_verified !== true) throw httpError(401, 'A verified Google email is required.');
     let user = await UserAuth.findOne({ email: googleProfile.email, isDeleted: false });
     if (!user) {
         const username = googleProfile.email.split('@')[0].toLowerCase();
@@ -155,15 +65,17 @@ const googleAuth = async (googleProfile) => {
             firstName: googleProfile.given_name,
             lastName: googleProfile.family_name,
             isEmailVerified: true,
-            password: await bcrypt.hash(Math.random().toString(36).slice(-8), 10)
+            password: createOpaqueToken()
         });
         await user.save();
         await new UserProfile({ userId: user._id }).save();
     }
+    if (user.isBan || user.isDeactivated || user.isDeleted) throw httpError(403, 'Account unavailable.');
     return user;
 };
 
 const appleAuth = async (appleProfile) => {
+    if (!appleProfile.email || ![true, 'true'].includes(appleProfile.email_verified)) throw httpError(401, 'A verified Apple email is required.');
     let user = await UserAuth.findOne({ email: appleProfile.email, isDeleted: false });
     if (!user) {
         const username = appleProfile.email.split('@')[0].toLowerCase();
@@ -173,11 +85,12 @@ const appleAuth = async (appleProfile) => {
             firstName: appleProfile.given_name || '',
             lastName: appleProfile.family_name || '',
             isEmailVerified: true,
-            password: await bcrypt.hash(Math.random().toString(36).slice(-8), 10)
+            password: createOpaqueToken()
         });
         await user.save();
         await new UserProfile({ userId: user._id }).save();
     }
+    if (user.isBan || user.isDeactivated || user.isDeleted) throw httpError(403, 'Account unavailable.');
     return user;
 };
 
@@ -185,12 +98,6 @@ const appleAuth = async (appleProfile) => {
 export default {
     registerUser,
     loginUser,
-    forgotPassword,
-    resetPassword,
-    sendEmailOTP,
-    verifyEmailOTP,
-    sendPhoneOTP,
-    verifyPhoneOTP,
     googleAuth,
     appleAuth   
 };

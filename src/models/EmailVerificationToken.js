@@ -5,6 +5,7 @@ import mongoose from 'mongoose';
 const { Schema } = mongoose;
 
 const EmailVerificationTokenSchema = new mongoose.Schema({
+  attempts: { type: Number, default: 0 },
   userId: {
     type: mongoose.Schema.Types.ObjectId,
     required: true,

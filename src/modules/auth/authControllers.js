@@ -18,6 +18,8 @@
 // const { createRequestLogger } = require("../../utils/requestLogger");
 import { validationResult } from 'express-validator';
 import jwt from 'jsonwebtoken';
+import { requestReset, verifyReset, completeReset } from './passwordResetService.js';
+import { createOtp, publicUser, hashSecret } from '../../utils/security.js';
 import { OAuth2Client } from 'google-auth-library';
 import appleSignin from 'apple-signin-auth';
 import UserAuth from '../../models/UserAuth.js';
@@ -34,14 +36,14 @@ import { createRequestLogger } from '../../utils/requestLogger.js';
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
 const generate6DigitToken = () => {
-  return Math.floor(100000 + Math.random() * 900000).toString();
+  return createOtp();
 };
 
 const saveEmailVerificationToken = async (userId, token) => {
   const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
   await EmailVerificationToken.findOneAndUpdate(
     { userId },
-    { token, expiresAt },
+    { token: hashSecret(token), expiresAt, attempts: 0, isUsed: false },
     { upsert: true, new: true }
   );
 };
@@ -194,7 +196,7 @@ const login = async (req, res) => {
     const { email, password } = req.body;
     const user = await UserAuth.findOne({ email });
 
-    if (!user || !(await user.matchPassword(password))) {
+    if (!user || user.isDeleted || user.isBan || user.isDeactivated || !(await user.matchPassword(password))) {
       return res
         .status(401)
         .json(errorResponse({ message: "Invalid email or password." }, 401));
@@ -227,7 +229,7 @@ const login = async (req, res) => {
         );
     }
 
-    const token = jwt.sign({ userId: user._id }, process.env.JWT_SECRET_KEY, {
+    const token = jwt.sign({ userId: user._id, tokenVersion: user.tokenVersion ?? 0 }, process.env.JWT_SECRET_KEY, {
       expiresIn: "7d",
     });
 
@@ -256,8 +258,7 @@ const logout = async (req, res) => {
   log.info("Incoming logout request");
 
   try {
-    // Note: Since JWT is stateless, logout is typically handled client-side
-    // by removing the token. Server can optionally maintain a token blacklist
+    await UserAuth.updateOne({ _id: req.user.userId }, { $inc: { tokenVersion: 1 } });
     log.info("User logged out");
     return res
       .status(200)
@@ -276,178 +277,22 @@ const logout = async (req, res) => {
 };
 
 const forgotPassword = async (req, res) => {
-  const log = createRequestLogger(req);
-  log.info("Incoming forgot password request");
-
-  try {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      log.warn("Validation failed during forgot password");
-      return res.status(400).json(
-        errorResponse(
-          {
-            message: "Please provide a valid email address.",
-            errors: errors.array(),
-          },
-          400
-        )
-      );
-    }
-
-    const { email } = req.body;
-    const { user, resetToken } = await authService.forgotPassword(email);
-
-    await sendPasswordResetEmail(email, resetToken)
-      .then(() => log.info(`Password reset email sent to ${email}`))
-      .catch((err) =>
-        log.error(`Failed to send password reset email: ${err.message}`)
-      );
-
-    return res
-      .status(200)
-      .json(
-        successResponse(
-          {},
-          `A password verification code has been sent to ${email}. Please check your inbox.`
-        )
-      );
-  } catch (error) {
-    log.error(`Error during forgot password: ${error.message}`);
-    return res.status(404).json(
-      errorResponse(
-        {
-          message: "No account found with that email address.",
-        },
-        404
-      )
-    );
-  }
+  if (!validationResult(req).isEmpty()) return res.status(400).json({ message: 'Enter a valid email.' });
+  try { await requestReset(req.body.email, sendPasswordResetEmail); }
+  catch { createRequestLogger(req).error('Password reset delivery failed'); }
+  return res.json(successResponse({}, 'If the account exists, a verification code has been sent.'));
 };
-
 const verifyForgotPasswordToken = async (req, res) => {
-  const log = createRequestLogger(req);
-  log.info("Incoming forgot password token verification request");
-
-  try {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      log.warn("Validation failed during forgot password verification");
-      return res.status(400).json(
-        errorResponse(
-          {
-            message: "Invalid input for password reset verification.",
-            errors: errors.array(),
-          },
-          400
-        )
-      );
-    }
-
-    const { email, otp } = req.body;
-    const user = await UserAuth.findOne({ email });
-
-    if (!user) {
-      log.warn(`User not found for email: ${email}`);
-      return res
-        .status(404)
-        .json(errorResponse({ message: "User not found." }, 404));
-    }
-
-    const tokenEntry = await PasswordResetToken.findOne({ userId: user._id });
-    const isExpired = tokenEntry?.expiresAt < new Date();
-    console.log(tokenEntry)
-
-    if (!tokenEntry || tokenEntry.token !== otp || isExpired) {
-      if (isExpired) {
-        await PasswordResetToken.deleteOne({ userId: user._id });
-
-        const newOtp = generate6DigitToken();
-        await savePasswordVerificationToken(user._id, newOtp); // assumes this saves with expiry
-        await sendPasswordResetEmail(user.email, newOtp);
-
-        log.warn("Expired OTP: previous token deleted and new one sent.");
-        return res.status(400).json(
-          errorResponse(
-            {
-              message: "OTP has expired. A new code has been sent to your email.",
-            },
-            400
-          )
-        );
-      }
-
-      log.warn(`Invalid OTP provided for user: ${user._id}`);
-      return res
-        .status(400)
-        .json(errorResponse({ message: "Invalid OTP." }, 400));
-    }
-
-    log.info(`OTP verified successfully for user: ${user.email}`);
-    return res
-      .status(200)
-      .json(
-        successResponse(
-          {},
-          "OTP verified successfully. You may now reset your password."
-        )
-      );
-  } catch (error) {
-    log.error(`Error verifying OTP: ${error.message}`);
-    return res.status(500).json(
-      errorResponse(
-        {
-          message: "An error occurred while verifying the OTP.",
-        },
-        500
-      )
-    );
-  }
+  if (!validationResult(req).isEmpty()) return res.status(400).json({ message: 'Invalid verification code.' });
+  try { return res.json(successResponse(await verifyReset(req.body.email, req.body.otp), 'Code verified.')); }
+  catch (error) { return res.status(error.status || 500).json({ message: error.status ? error.message : 'Unable to verify code.' }); }
 };
-
-
 const resetPassword = async (req, res) => {
-  const log = createRequestLogger(req);
-  log.info("Incoming reset password request");
-  
-
+  if (!validationResult(req).isEmpty()) return res.status(400).json({ message: 'Invalid reset token or password.' });
   try {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      log.warn("Validation failed during reset password");
-      return res.status(400).json(
-        errorResponse(
-          {
-            message: "Invalid reset token or password.",
-            errors: errors.array(),
-          },
-          400
-        )
-      );
-    }
-
-    const {email, newPassword } = req.body;
-    await authService.resetPassword(email, newPassword);
-
-    log.info("Password reset successful");
-    return res
-      .status(200)
-      .json(
-        successResponse(
-          {},
-          "Your password has been reset successfully. You can now log in with your new password."
-        )
-      );
-  } catch (error) {
-    log.error(`Error during password reset: ${error.message}`);
-    return res.status(400).json(
-      errorResponse(
-        {
-          message: "Invalid or expired reset token. Please request a new one.",
-        },
-        400
-      )
-    );
-  }
+    await completeReset(req.body.email, req.body.resetToken, req.body.newPassword);
+    return res.json(successResponse({}, 'Password updated. Please sign in.'));
+  } catch (error) { return res.status(error.status || 500).json({ message: error.status ? error.message : 'Unable to reset password.' }); }
 };
 
 const sendEmailVerification = async (req, res) => {
@@ -470,7 +315,9 @@ const sendEmailVerification = async (req, res) => {
     }
 
     const { email } = req.body;
-    const { user, token, otp } = await authService.sendEmailOTP(email);
+    const user = await UserAuth.findOne({ email, isDeleted: false, isEmailVerified: false });
+    if (!user) return res.json(successResponse({}, 'If eligible, a code will be sent.'));
+    const otp = createOtp(); await saveEmailVerificationToken(user._id, otp);
 
     await sendVerificationEmail(email, otp)
       .then(() => log.info(`Verification OTP sent to ${email}`))
@@ -482,7 +329,7 @@ const sendEmailVerification = async (req, res) => {
       .status(200)
       .json(
         successResponse(
-          { token },
+          { userId: user._id },
           `A verification code has been sent to ${email}. Please check your inbox.`
         )
       );
@@ -529,9 +376,9 @@ const verifyEmail = async (req, res) => {
         .json(errorResponse({ message: "User not found." }, 404));
     }
 
-    const tokenEntry = await EmailVerificationToken.findOne({ userId });
+    const tokenEntry = await EmailVerificationToken.findOneAndUpdate({ userId, isUsed: false, attempts: { $lt: 5 } }, { $inc: { attempts: 1 } }, { new: true });
     const isExpired = tokenEntry?.expiresAt < new Date();
-    if (!tokenEntry || tokenEntry.token !== otp || isExpired) {
+    if (!tokenEntry || tokenEntry.token !== hashSecret(otp) || isExpired) {
       if (isExpired) {
         await EmailVerificationToken.deleteOne({ userId });
 
@@ -556,12 +403,13 @@ const verifyEmail = async (req, res) => {
         .json(errorResponse({ message: "Invalid verification code." }, 400));
     }
 
+    const consumed = await EmailVerificationToken.findOneAndDelete({ _id: tokenEntry._id, token: hashSecret(otp), expiresAt: { $gt: new Date() }, isUsed: false });
+    if (!consumed) return res.status(400).json(errorResponse({message:'Invalid verification code.'},400));
     user.isEmailVerified = true;
     await user.save();
-    await EmailVerificationToken.deleteOne({ userId });
 
     const token = jwt.sign(
-      { userId: user._id, role: user.role },
+      { userId: user._id, role: user.role, tokenVersion: user.tokenVersion ?? 0 },
       process.env.JWT_SECRET_KEY,
       { expiresIn: "7d" }
     );
@@ -592,112 +440,13 @@ const verifyEmail = async (req, res) => {
   }
 };
 
-const sendPhoneVerification = async (req, res) => {
-  const log = createRequestLogger(req);
-  log.info("Incoming phone verification request");
-
-  try {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      log.warn("Validation failed during phone verification request");
-      return res.status(400).json(
-        errorResponse(
-          {
-            message: "Please provide a valid country code and phone number.",
-            errors: errors.array(),
-          },
-          400
-        )
-      );
-    }
-
-    const { countryCode, phoneNumber } = req.body;
-    const { user, token, otp } = await authService.sendPhoneOTP(
-      countryCode,
-      phoneNumber
-    );
-
-    await sendVerificationSMS(countryCode + phoneNumber, otp)
-      .then(() =>
-        log.info(`Verification OTP sent to ${countryCode}${phoneNumber}`)
-      )
-      .catch((err) =>
-        log.error(`Failed to send verification OTP: ${err.message}`)
-      );
-
-    return res
-      .status(200)
-      .json(
-        successResponse(
-          { token },
-          `A verification code has been sent to ${countryCode}${phoneNumber}.`
-        )
-      );
-  } catch (error) {
-    log.error(`Error during phone verification request: ${error.message}`);
-    return res.status(400).json(
-      errorResponse(
-        {
-          message:
-            error.message === "Phone already verified"
-              ? "This phone number is already verified."
-              : "No account found with that phone number.",
-        },
-        400
-      )
-    );
-  }
-};
-
-const verifyPhone = async (req, res) => {
-  const log = createRequestLogger(req);
-  log.info("Incoming phone verification attempt");
-
-  try {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      log.warn("Validation failed during phone verification");
-      return res.status(400).json(
-        errorResponse(
-          {
-            message: "Invalid phone number or OTP.",
-            errors: errors.array(),
-          },
-          400
-        )
-      );
-    }
-
-    const { countryCode, phoneNumber, otp, token } = req.body;
-    const decoded = jwt.verify(token, process.env.JWT_SECRET_KEY);
-    const user = await authService.verifyPhoneOTP(decoded.userId, otp, token);
-
-    log.info(`Phone verified for user: ${countryCode}${phoneNumber}`);
-    return res
-      .status(200)
-      .json(
-        successResponse(
-          { phoneNumber: user.phoneNumber },
-          "Phone number verified successfully!"
-        )
-      );
-  } catch (error) {
-    log.error(`Error during phone verification: ${error.message}`);
-    return res.status(400).json(
-      errorResponse(
-        {
-          message: "Invalid or expired verification code.",
-        },
-        400
-      )
-    );
-  }
-};
+const sendPhoneVerification = async (req, res) => res.status(503).json(errorResponse({message:'Phone verification is not configured.'},503));
+const verifyPhone = sendPhoneVerification;
 
 const googleAuth = async (req, res) => { 
   const log = createRequestLogger(req);
   log.info("Incoming Google auth request");
-  console.log("Google auth request body:", req.body);
+
   
 
   try {
@@ -729,7 +478,7 @@ const googleAuth = async (req, res) => {
 
     const user = await authService.googleAuth(payload);
     const token = jwt.sign(
-      { userId: user._id, role: user.role },
+      { userId: user._id, role: user.role, tokenVersion: user.tokenVersion ?? 0 },
       process.env.JWT_SECRET_KEY,
       { expiresIn: "7d" }
     );
@@ -782,10 +531,12 @@ const appleAuth = async (req, res) => {
       );
     }
 
+    if (!process.env.APPLE_CLIENT_ID) throw new Error('Apple sign-in is not configured.');
     const { identityToken } = req.body;
     const {
       email,
       sub: appleId,
+      email_verified,
       given_name,
       family_name,
     } = await appleSignin.verifyIdToken(identityToken, {
@@ -796,11 +547,12 @@ const appleAuth = async (req, res) => {
     const user = await authService.appleAuth({
       email,
       appleId,
+      email_verified,
       given_name,
       family_name,
     });
     const token = jwt.sign(
-      { userId: user._id, role: user.role },
+      { userId: user._id, role: user.role, tokenVersion: user.tokenVersion ?? 0 },
       process.env.JWT_SECRET_KEY,
       { expiresIn: "7d" }
     );

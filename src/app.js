@@ -1,3 +1,11 @@
+import studioRoutes from './modules/studio/studioRoutes.js';
+import pushRoutes from './modules/push/pushRoutes.js';
+import experienceRoutes from './modules/experience/experienceRoutes.js';
+import adminRoutes from './modules/admin/adminRoutes.js';
+import storeBillingRoutes from './modules/subscription/storeBillingRoutes.js';
+import playbackRoutes from './modules/media/playbackRoutes.js';
+import catalogProjection from './middlewares/catalogProjection.js';
+import paymentController from './modules/payment/paymentControllers.js';
 // src/app.js
 // const express = require('express');
 // const helmet = require('helmet');
@@ -47,10 +55,13 @@ app.use(cors({ origin: process.env.CORS_ORIGIN || '*' }));
 // Rate limiting
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 mins
-  max: 100, // limit each IP
+  max: 1200, // limit each IP
   message: 'Too many requests, please try again later.',
 });
-app.use(limiter);
+app.use((req, res, next) => req.path.startsWith('/api/v1/store-notifications/') || req.path === '/api/v1/payment/webhook' ? next() : limiter(req, res, next));
+
+// Signature verification requires untouched bytes.
+app.post('/api/v1/payment/webhook', express.raw({ type: 'application/json', limit: '1mb' }), paymentController.handleWebhook);
 
 // Body parser
 app.use(express.json());
@@ -60,8 +71,15 @@ app.use(express.urlencoded({ extended: true }));
 app.use(morganMiddleware);
 app.use(assignLogId);
 app.use(responseLogger);
+app.use(catalogProjection);
 
 // Routes
+app.use('/api/v1/push',pushRoutes);
+app.use('/api/v1/experience', experienceRoutes);
+app.use('/api/v1/studio',studioRoutes);
+app.use('/api/v1/admin', adminRoutes);
+app.use('/api/v1', playbackRoutes);
+app.use('/api/v1', storeBillingRoutes);
 app.use('/api/v1/auth', authRoutes);
 app.use('/api/v1/media',mediaRoutes);
 app.use('/api/v1/media-library', mediaLibraryRoutes);
@@ -103,6 +121,11 @@ app.get('/api/health', async (req, res) => {
   });
 });
 
+
+app.use((error, req, res, next) => {
+  if (res.headersSent) return next(error);
+  res.status(error.status || 500).json({ message: error.status ? error.message : 'An unexpected error occurred.', code: error.code || 'SERVER_ERROR' });
+});
 
 // 404 handler
 app.use((req, res, next) => {

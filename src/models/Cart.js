@@ -14,9 +14,9 @@ const CartSchema = new Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'UserAuth',
     required: true,
-    index: true,
   },
-}, { timestamps: true });
+}, { timestamps: true, optimisticConcurrency: true });
+CartSchema.index({ user: 1 }, { unique: true });
 
 
 // Export the Cart model

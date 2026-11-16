@@ -22,7 +22,7 @@ const createProductController = async (req, res) => {
     return res.status(201).json(successResponse(product, "Product created successfully", 201));
   } catch (error) {
     log.error("Error creating product", { error: error.message });
-    return res.status(500).json(errorResponse({ message: error.message }, 500));
+    return res.status(error.status || 500).json(errorResponse({ message: error.message }, 500));
   }
 };
 
@@ -46,7 +46,7 @@ const updateProductController = async (req, res) => {
     return res.status(200).json(successResponse(product, "Product updated successfully", 200));
   } catch (error) {
     log.error("Error updating product", { error: error.message });
-    return res.status(500).json(errorResponse({ message: error.message }, 500));
+    return res.status(error.status || 500).json(errorResponse({ message: error.message }, 500));
   }
 };
 
@@ -64,7 +64,7 @@ const deleteProductController = async (req, res) => {
     return res.status(200).json(successResponse({}, "Product deleted successfully", 200));
   } catch (error) {
     log.error("Error deleting product", { error: error.message });
-    return res.status(500).json(errorResponse({ message: error.message }, 500));
+    return res.status(error.status || 500).json(errorResponse({ message: error.message }, 500));
   }
 };
 
@@ -82,7 +82,7 @@ const getAllProductsController = async (req, res) => {
     return res.status(200).json(successResponse(products, "Products fetched successfully", 200));
   } catch (error) {
     log.error("Error fetching products", { error: error.message });
-    return res.status(500).json(errorResponse({ message: "Failed to fetch products. Please try again." }, 500));
+    return res.status(error.status || 500).json(errorResponse({ message: "Failed to fetch products. Please try again." }, 500));
   }
 };
 
@@ -100,7 +100,7 @@ const getProductByIdController = async (req, res) => {
     return res.status(200).json(successResponse(product, "Product fetched successfully", 200));
   } catch (error) {
     log.error("Error fetching product", { error: error.message });
-    return res.status(500).json(errorResponse({ message: error.message }, 500));
+    return res.status(error.status || 500).json(errorResponse({ message: error.message }, 500));
   }
 };
 
@@ -120,7 +120,7 @@ const addToCartController = async (req, res) => {
     return res.status(200).json(successResponse(cart, "Product added to cart successfully", 200));
   } catch (error) {
     log.error("Error adding product to cart", { error: error.message });
-    return res.status(500).json(errorResponse({ message: error.message }, 500));
+    return res.status(error.status || 500).json(errorResponse({ message: error.message }, 500));
   }
 };
 
@@ -144,7 +144,7 @@ const removeFromCartController = async (req, res) => {
     return res.status(200).json(successResponse(cart, "Product removed from cart successfully", 200));
   } catch (error) {
     log.error("Error removing product from cart", { error: error.message });
-    return res.status(500).json(errorResponse({ message: error.message }, 500));
+    return res.status(error.status || 500).json(errorResponse({ message: error.message }, 500));
   }
 };
 
@@ -164,7 +164,7 @@ const getCartController = async (req, res) => {
   } catch (error) {
     console.log("Error fetching cart", error);
     log.error("Error fetching cart", { error: error.message });
-    return res.status(500).json(errorResponse({ message: error.message }, 500));
+    return res.status(error.status || 500).json(errorResponse({ message: error.message }, 500));
   }
 };
 
@@ -173,7 +173,7 @@ const checkoutController = async (req, res) => {
   const log = createRequestLogger(req);
   log.info("Checking out cart for user", { userId: req.user.userId });
   try {
-    const order = await storeService.checkout(req.user.userId, log);
+    const order = await storeService.checkout(req.user.userId, { addressId: req.body.addressId, checkoutKey: req.headers['idempotency-key'] });
     if (!order) {
       log.warn("Cart is empty for user", { userId: req.user.userId });
       return res.status(400).json(errorResponse({ message: "Cart is empty" }, 400));
@@ -182,7 +182,7 @@ const checkoutController = async (req, res) => {
     return res.status(200).json(successResponse(order, "Checkout successful", 200));
   } catch (error) {
     log.error("Error during checkout", { error: error.message });
-    return res.status(500).json(errorResponse({ message: error.message }, 500));
+    return res.status(error.status || 500).json(errorResponse({ message: error.message }, 500));
   }
 };
 
@@ -200,7 +200,7 @@ const getOrderHistoryController = async (req, res) => {
     return res.status(200).json(successResponse(orders, "Order history fetched successfully", 200));
   } catch (error) {
     log.error("Error fetching order history", { error: error.message });
-    return res.status(500).json(errorResponse({ message: error.message }, 500));
+    return res.status(error.status || 500).json(errorResponse({ message: error.message }, 500));
   }
 };
 
@@ -209,7 +209,7 @@ const getOrderByIdController = async (req, res) => {
   const log = createRequestLogger(req);
   log.info("Fetching order by ID", { orderId: req.params.orderId });
   try {
-    const order = await storeService.getOrderById(req.params.orderId, log);
+    const order = await storeService.getOrderById(req.params.orderId, req.user.userId);
     if (!order) {
       log.warn("Order not found", { orderId: req.params.orderId });
       return res.status(404).json(errorResponse({ message: "Order not found" }, 404));
@@ -218,7 +218,7 @@ const getOrderByIdController = async (req, res) => {
     return res.status(200).json(successResponse(order, "Order fetched successfully", 200));
   } catch (error) {
     log.error("Error fetching order", { error: error.message });
-    return res.status(500).json(errorResponse({ message: error.message }, 500));
+    return res.status(error.status || 500).json(errorResponse({ message: error.message }, 500));
   }
 };
 

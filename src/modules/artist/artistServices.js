@@ -1,3 +1,4 @@
+import {publicMedia} from '../../domain/catalog.js';
 // const mongoose = require('mongoose');
 // const Artist = require('../../models/Artist');
 // const UserAuth = require('../../models/UserAuth');
@@ -27,7 +28,7 @@ const getAllArtists = async (userId) => {
     const artists = await Artist.find({ isActive: true })
       .populate({
         path: 'media',
-        match: { isActive: true, visibility: 'public' },
+        match: publicMedia(),
         select: 'title description type duration genres tags transcodingStatus',
       })
       .lean();
@@ -63,55 +64,9 @@ const getAllArtists = async (userId) => {
 };
 
 const createArtist = async (userId, artistData) => {
-  const log = createRequestLogger({ userId });
-  log.info(`Creating artist with name: ${artistData.name}`);
-
-  const session = await mongoose.startSession();
-  session.startTransaction();
-
-  try {
-    const user = await UserAuth.findById(userId).session(session);
-    if (!user) {
-      throw new Error('User not found');
-    }
-
-    // Check if user is already an artist
-    if (user.role === 'artist') {
-      throw new Error('User is already registered as an artist');
-    }
-
-    // Check for duplicate artist name
-    const existingArtist = await Artist.findOne({ name: artistData.name }).session(session);
-    if (existingArtist) {
-      throw new Error('Artist name already exists');
-    }
-
-    // Create artist
-    const artist = new Artist({
-      name: artistData.name,
-      bio: artistData.bio || '',
-      profilePicture: artistData.profilePicture || '',
-      socialLinks: artistData.socialLinks || {},
-      genres: artistData.genres || [],
-      isActive: true,
-    });
-
-    await artist.save({ session });
-
-    // Update user role to artist
-    user.role = 'artist';
-    await user.save({ session });
-
-    await session.commitTransaction();
-    log.info(`Artist created and user role updated: ${artist.name}`);
-    return artist;
-  } catch (error) {
-    await session.abortTransaction();
-    log.error(`Error creating artist: ${error.message}`);
-    throw error;
-  } finally {
-    session.endSession();
-  }
+ const user=await UserAuth.findById(userId);
+ if(user?.role!=='admin')throw new Error('Administrator approval required');
+ return Artist.create({name:artistData.name,bio:artistData.bio||'',profilePicture:artistData.profilePicture||'',socialLinks:artistData.socialLinks||{},genres:artistData.genres||[]});
 };
 
 const getArtistById = async (artistId, userId) => {
@@ -122,8 +77,8 @@ const getArtistById = async (artistId, userId) => {
     const artist = await Artist.findById(artistId)
       .populate({
         path: 'media',
-        match: { isActive: true, visibility: 'public' },
-        select: 'title description type duration genres tags transcodingStatus mediaUrl thumbnailUrl',
+        match: publicMedia(),
+        select: 'title description type duration genres tags transcodingStatus thumbnailUrl',
       })
       .lean();
 
@@ -247,86 +202,15 @@ const deleteArtist = async (userId, artistId) => {
 };
 
 const followArtist = async (userId, artistId) => {
-  const log = createRequestLogger({ userId });
-  log.info(`User ${userId} attempting to follow artist ${artistId}`);
-
-  const session = await mongoose.startSession();
-  session.startTransaction();
-
-  try {
-    // Check if artist exists and is active
-    const artist = await Artist.findById(artistId).session(session);
-    if (!artist || !artist.isActive) {
-      throw new Error('Artist not found');
-    }
-
-    // Check if user exists
-    const user = await UserAuth.findById(userId).session(session);
-    if (!user) {
-      throw new Error('User not found');
-    }
-
-    // Check if already following
-    const existingFollow = await UserFollowArtist.findOne({
-      userId,
-      artistId,
-      isActive: true,
-    }).session(session);
-    if (existingFollow) {
-      throw new Error('You are already following this artist');
-    }
-
-    // Create follow record
-    const followRecord = new UserFollowArtist({
-      userId,
-      artistId,
-      followedAt: new Date(),
-      isActive: true,
-    });
-
-    await followRecord.save({ session });
-
-    await session.commitTransaction();
-    log.info(`User ${userId} followed artist ${artistId}`);
-    return { artistId, userId, followedAt: followRecord.followedAt };
-  } catch (error) {
-    await session.abortTransaction();
-    log.error(`Error following artist: ${error.message}`);
-    throw error;
-  } finally {
-    session.endSession();
-  }
+ if(!await Artist.exists({_id:artistId,isActive:true}))throw new Error('Artist not found');
+ const query={userId,artistId};
+ try{await UserFollowArtist.updateOne(query,{$set:{isActive:true},$setOnInsert:{followedAt:new Date()}},{upsert:true});}
+ catch(e){if(e.code!==11000)throw e;await UserFollowArtist.updateOne(query,{$set:{isActive:true}});}
+ return {artistId,userId,following:true};
 };
-
 const unfollowArtist = async (userId, artistId) => {
-  const log = createRequestLogger({ userId });
-  log.info(`User ${userId} attempting to unfollow artist ${artistId}`);
-
-  const session = await mongoose.startSession();
-  session.startTransaction();
-
-  try {
-    // Check if follow record exists
-    const followRecord = await UserFollowArtist.findOneAndUpdate(
-      { userId, artistId, isActive: true },
-      { isActive: false },
-      { new: true, session }
-    );
-
-    if (!followRecord) {
-      throw new Error('You are not following this artist');
-    }
-
-    await session.commitTransaction();
-    log.info(`User ${userId} unfollowed artist ${artistId}`);
-    return { message: 'Unfollowed artist successfully' };
-  } catch (error) {
-    await session.abortTransaction();
-    log.error(`Error unfollowing artist: ${error.message}`);
-    throw error;
-  } finally {
-    session.endSession();
-  }
+ await UserFollowArtist.updateOne({userId,artistId},{$set:{isActive:false}});
+ return {artistId,following:false};
 };
 
 export default {

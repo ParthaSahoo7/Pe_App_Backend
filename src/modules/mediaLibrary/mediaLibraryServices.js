@@ -1,3 +1,6 @@
+import Preferences from '../../models/ExperiencePreferences.js';
+import { publicMedia } from '../../domain/catalog.js';
+import { createMediaGrant } from '../media/playbackService.js';
 import mongoose from 'mongoose';
 import { S3Client, GetObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -17,7 +20,7 @@ const createPlaylist = async (userId, { name, description, mediaItems, thumbnail
   log.info(`Creating playlist: ${name}`);
 
   if (mediaItems) {
-    const mediaExists = await Media.find({ _id: { $in: mediaItems } });
+    const mediaExists = await Media.find({ _id: { $in: mediaItems }, ...publicMedia() });
     if (mediaExists.length !== mediaItems.length) {
       throw new Error('One or more media items not found');
     }
@@ -41,7 +44,7 @@ const createPlaylist = async (userId, { name, description, mediaItems, thumbnail
 
   await playlist.save();
   log.info(`Playlist created: ${playlist._id}`);
-  return (await playlist.populate('mediaItems', 'title type thumbnailUrl')).populate('createdBy', 'username');
+  return (await playlist.populate({ path: 'mediaItems', select: 'title type thumbnailUrl', match: publicMedia() })).populate('createdBy', 'username');
 };
 
 const getUserPlaylists = async (userId, queryParams, log) => {
@@ -63,9 +66,9 @@ const getUserPlaylists = async (userId, queryParams, log) => {
   }
 
   const playlists = await Playlist.find(query)
-    .populate('mediaItems', 'title type thumbnailUrl')
+    .populate({ path: 'mediaItems', select: 'title type thumbnailUrl', match: publicMedia() })
     .populate('createdBy', 'username')
-    .sort({ createdAt: -1 });
+    .sort({ createdAt: -1 }).limit(100);
 
   return playlists;
 };
@@ -73,8 +76,8 @@ const getUserPlaylists = async (userId, queryParams, log) => {
 const getPlaylistById = async (userId, playlistId, log) => {
   log.info(`Fetching playlist: ${playlistId}`);
 
-  const playlist = await Playlist.findById(playlistId)
-    .populate('mediaItems', 'title type thumbnailUrl')
+  const playlist = await Playlist.findOne({ _id: playlistId, isActive: true })
+    .populate({ path: 'mediaItems', select: 'title type thumbnailUrl', match: publicMedia() })
     .populate('createdBy', 'username');
 
   if (!playlist) {
@@ -108,9 +111,9 @@ const updatePlaylist = async (userId, playlistId, updateData) => {
   }
 
 
-  Object.assign(playlist, updateData);
+  for (const key of ['name', 'description', 'thumbnailUrl']) if (updateData[key] !== undefined) playlist[key] = updateData[key];
   await playlist.save();
-  return playlist.populate('mediaItems', 'title type thumbnailUrl');
+  return playlist.populate({ path: 'mediaItems', select: 'title type thumbnailUrl', match: publicMedia() });
 };
 
 const addMediaToPlaylist = async (userId, playlistId, mediaId) => {
@@ -127,7 +130,7 @@ const addMediaToPlaylist = async (userId, playlistId, mediaId) => {
     throw new Error('Playlist not found or unauthorized');
   }
 
-  const media = await Media.findById(mediaId);
+  const media = await Media.findOne({ _id: mediaId, ...publicMedia() });
   if (!media) {
     throw new Error('Media not found');
   }
@@ -137,7 +140,7 @@ const addMediaToPlaylist = async (userId, playlistId, mediaId) => {
     await playlist.save();
   }
 
-  return (await playlist.populate('mediaItems', 'title type thumbnailUrl')).populate('createdBy', 'username');
+  return (await playlist.populate({ path: 'mediaItems', select: 'title type thumbnailUrl', match: publicMedia() })).populate('createdBy', 'username');
 };
 
 const removeMediaFromPlaylist = async (userId, playlistId, mediaId) => {
@@ -165,7 +168,7 @@ const removeMediaFromPlaylist = async (userId, playlistId, mediaId) => {
   playlist.mediaItems.splice(index, 1);
   await playlist.save();
 
-  return playlist.populate('mediaItems', 'title type thumbnailUrl');
+  return playlist.populate({ path: 'mediaItems', select: 'title type thumbnailUrl', match: publicMedia() });
 };
 
 const deletePlaylist = async (userId, playlistId) => {
@@ -191,11 +194,12 @@ const updateWatchingHistory = async (userId, mediaId, { lastWatchedPosition, isC
   const log = createRequestLogger({ userId });
   log.info(`Updating watching history for media: ${mediaId}`);
 
-  const media = await Media.findById(mediaId);
+  const media = await Media.findOne({ _id: mediaId, ...publicMedia() });
   if (!media) {
     throw new Error('Media not found');
   }
 
+  if((await Preferences.findOne({userId}).lean())?.saveHistory===false)return null;
   const history = await WatchingHistory.findOneAndUpdate(
     { userId, mediaId },
     {
@@ -210,7 +214,7 @@ const updateWatchingHistory = async (userId, mediaId, { lastWatchedPosition, isC
     await Media.findByIdAndUpdate(mediaId, { $inc: { views: 1 } });
   }
 
-  return history.populate('mediaId', 'title type thumbnailUrl');
+  return history.populate({ path: 'mediaId', select: 'title type thumbnailUrl', match: publicMedia() });
 };
 
 const getWatchingHistory = async (userId) => {
@@ -218,7 +222,7 @@ const getWatchingHistory = async (userId) => {
   log.info('Fetching watching history');
 
   const history = await WatchingHistory.find({ userId })
-    .populate('mediaId', 'title type thumbnailUrl duration')
+    .populate({ path: 'mediaId', select: 'title type thumbnailUrl duration', match: publicMedia() })
     .sort({ lastWatchedAt: -1 });
 
   return history;
@@ -228,7 +232,7 @@ const addToFavourites = async (userId, mediaId) => {
   const log = createRequestLogger({ userId });
   log.info(`Adding media ${mediaId} to favourites`);
 
-  const media = await Media.findById(mediaId);
+  const media = await Media.findOne({ _id: mediaId, ...publicMedia() });
   if (!media) {
     throw new Error('Media not found');
   }
@@ -239,7 +243,7 @@ const addToFavourites = async (userId, mediaId) => {
     { upsert: true, new: true }
   );
 
-  return favourite.populate('mediaId', 'title type thumbnailUrl');
+  return favourite.populate({ path: 'mediaId', select: 'title type thumbnailUrl', match: publicMedia() });
 };
 
 const removeFromFavourites = async (userId, mediaId) => {
@@ -259,8 +263,8 @@ const getFavourites = async (userId) => {
   log.info('Fetching favourites');
 
   const favourites = await Favourite.find({ userId })
-    .populate('mediaId', 'title type thumbnailUrl')
-    .sort({ createdAt: -1 });
+    .populate({ path: 'mediaId', select: 'title type thumbnailUrl', match: publicMedia() })
+    .sort({ createdAt: -1 }).limit(100);
 
   return favourites;
 };
@@ -269,7 +273,7 @@ const addToWatchLater = async (userId, mediaId) => {
   const log = createRequestLogger({ userId });
   log.info(`Adding media ${mediaId} to watch later`);
 
-  const media = await Media.findById(mediaId);
+  const media = await Media.findOne({ _id: mediaId, ...publicMedia() });
   if (!media) {
     throw new Error('Media not found');
   }
@@ -280,7 +284,7 @@ const addToWatchLater = async (userId, mediaId) => {
     { upsert: true, new: true }
   );
 
-  return watchLater.populate('mediaId', 'title type thumbnailUrl');
+  return watchLater.populate({ path: 'mediaId', select: 'title type thumbnailUrl', match: publicMedia() });
 };
 
 const removeFromWatchLater = async (userId, mediaId) => {
@@ -300,61 +304,22 @@ const getWatchLater = async (userId) => {
   log.info('Fetching watch later list');
 
   const watchLater = await WatchLater.find({ userId })
-    .populate('mediaId', 'title type thumbnailUrl')
-    .sort({ createdAt: -1 });
+    .populate({ path: 'mediaId', select: 'title type thumbnailUrl', match: publicMedia() })
+    .sort({ createdAt: -1 }).limit(100);
 
   return watchLater;
 };
 
-const initiateDownload = async (userId, { mediaId, mediaVariantId, resolution, fileSize }) => {
-  const log = createRequestLogger({ userId });
-  log.info(`Initiating download for media ${mediaId}, variant ${mediaVariantId}`);
-
-  const media = await Media.findById(mediaId);
-  if (!media) {
-    throw new Error('Media not found');
-  }
-
-  const variant = await MediaVariant.findById(mediaVariantId);
-  if (!variant || variant.mediaId.toString() !== mediaId.toString() || variant.resolution !== resolution) {
-    throw new Error('Invalid media variant');
-  }
-
-  const s3Client = new S3Client({
-    region: process.env.AWS_REGION,
-  });
-
-  const s3Key = variant.streamUrl.replace(`${process.env.AWS_S3_BUCKET_URL}/`, '');
-  const command = new GetObjectCommand({
-    Bucket: process.env.AWS_S3_BUCKET,
-    Key: s3Key,
-  });
-
-  const downloadUrl = await getSignedUrl(s3Client, command, { expiresIn: 7 * 24 * 60 * 60 });
-
-  const download = new Download({
-    userId,
-    mediaId,
-    mediaVariantId,
-    resolution,
-    downloadUrl,
-    fileSize,
-    expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-  });
-
-  await download.save();
-  log.info(`Download initiated: ${download._id}`);
-  return download.populate('mediaId', 'title type thumbnailUrl');
-};
+const initiateDownload = async (userId, { mediaId }) => createMediaGrant(userId, mediaId, { download: true });
 
 const getDownloads = async (userId) => {
   const log = createRequestLogger({ userId });
   log.info('Fetching downloads');
 
   const downloads = await Download.find({ userId, isActive: true })
-    .populate('mediaId', 'title type thumbnailUrl')
+    .populate({ path: 'mediaId', select: 'title type thumbnailUrl', match: publicMedia() })
     .populate('mediaVariantId', 'resolution streamUrl')
-    .sort({ createdAt: -1 });
+    .sort({ createdAt: -1 }).limit(100);
 
   return downloads;
 };

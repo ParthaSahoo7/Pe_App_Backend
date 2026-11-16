@@ -1,28 +1,14 @@
-import mongoose from "mongoose";
-const { Schema } = mongoose;
-const OrderSchema = new Schema({
-  items: [{
-    product: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: 'Product',
-      required: true,
-    },
-    quantity: { type: Number, required: true, min: 1 },
-  }],
-  user: {
-    type: mongoose.Schema.Types.ObjectId,
-    ref: 'UserAuth',
-    required: true,
-    index: true,
-  },
-  totalAmount: { type: Number, required: true },
-  status: {
-    type: String,
-    enum: ['pending', 'completed', 'cancelled'],
-    default: 'pending',
-  },
-}, { timestamps: true });   
-
-// Export the Order model
-const Order = mongoose.model('Order', OrderSchema);
-export default Order; // ✅ Use ESM export
+import mongoose from 'mongoose';
+const schema = new mongoose.Schema({
+ user: { type: mongoose.Schema.Types.ObjectId, ref: 'UserAuth', required: true, index: true },
+ checkoutKey: { type: String, required: true },
+ items: [{ product: { type: mongoose.Schema.Types.ObjectId, ref: 'Product', required: true }, quantity: { type: Number, min: 1, required: true }, title: String, unitPriceCents: Number }],
+ totalAmount: { type: Number, required: true, min: 0 }, subtotalCents: Number, shippingCents: Number, taxCents: Number,
+ currency: { type: String, default: 'usd' }, addressSnapshot: { type: mongoose.Schema.Types.Mixed, required: true },
+ status: { type: String, enum: ['pending', 'paid', 'shipped', 'delivered', 'cancelled', 'refunded', 'completed'], default: 'pending' },
+ inventoryReleased: { type: Boolean, default: false },
+ taxCalculationId: String, taxTransactionId: String, taxReversalId: String,
+ reservationExpiresAt: Date, stripePaymentIntentId: String, trackingNumber: String,
+}, { timestamps: true });
+schema.index({ user: 1, checkoutKey: 1 }, { unique: true });
+export default mongoose.model('Order', schema);

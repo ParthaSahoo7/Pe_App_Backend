@@ -1,6 +1,6 @@
 import express from 'express';
 import { check } from 'express-validator';
-import authorizeUser from '../../middlewares/authorizeUser.js';
+import authorizeUser, { requireRole } from '../../middlewares/authorizeUser.js';
 import storeController from './storeController.js'
 // Define the router
 const router = express.Router();
@@ -9,7 +9,7 @@ const router = express.Router();
 
 router.post(
   '/create-product',
-  authorizeUser,
+  authorizeUser, requireRole('admin'),
   [
     check('name', 'Product name is required').notEmpty(),
     check('price', 'Product price is required').isNumeric(),
@@ -21,7 +21,7 @@ router.post(
 // update product
 router.put(
   '/update-product/:id',
-  authorizeUser,
+  authorizeUser, requireRole('admin'),
   [
     check('name', 'Product name is required').notEmpty(),
     check('price', 'Product price is required').isNumeric(),
@@ -33,7 +33,7 @@ router.put(
 // delete product
 router.delete(
   '/delete-product/:id',
-  authorizeUser,
+  authorizeUser, requireRole('admin'),
   storeController.deleteProductController
 );
 // get all product
@@ -62,7 +62,7 @@ router.post(
   authorizeUser,
   [
     check('productId', 'Product ID is required').notEmpty(),
-    check('quantity', 'Quantity is required').isNumeric(),
+    check('quantity', 'Quantity must be 1-99').isInt({ min: 1, max: 99 }).toInt(),
   ],
   storeController.addToCartController
 );

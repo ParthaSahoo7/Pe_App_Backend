@@ -4,6 +4,21 @@ import mongoose from 'mongoose';
 const { Schema } = mongoose;
 
 const MediaSchema = new Schema({
+  reviewStatus:{type:String,enum:['draft','pending','approved','changes_requested','rejected'],default:'draft'},
+  reviewRevision:{type:Number,default:0},reviewNote:{type:String,maxlength:3000},submittedAt:Date,reviewedAt:Date,
+  reviewedBy:{type:Schema.Types.ObjectId,ref:'UserAuth'},
+
+  relatedMediaIds: [{ type: Schema.Types.ObjectId, ref: 'Media' }],
+  relatedProductIds: [{ type: Schema.Types.ObjectId, ref: 'Product' }],
+  downloadRenditions: [{ quality: {type:String,enum:['small','standard','high']}, label:String, key:String, mimeType:String, bytes:Number, height:Number }],
+  streamTiers: [{ height: Number }],
+  downloadS3Key: String,
+  downloadMimeType: { type: String, enum: ['audio/mp4', 'audio/mpeg', 'video/mp4'] },
+  downloadBytes: Number,
+  downloadEnabled: { type: Boolean, default: false },
+  availableFrom: Date,
+  availableUntil: Date,
+  lyrics: { language: String, text: String, lines: [{ time: Number, text: String }] },
   title: { type: String, required: true },
   description: { type: String },
   type: {
@@ -53,8 +68,11 @@ const MediaSchema = new Schema({
   sharesCount: { type: Number, default: 0 },
 }, { timestamps: true });
 
+MediaSchema.index({reviewStatus:1,submittedAt:-1});
+
 // Index for efficient querying by uploadedBy and visibility
 MediaSchema.index({ uploadedBy: 1, visibility: 1 });
 
+MediaSchema.index({ isActive: 1, isPublished: 1, visibility: 1, transcodingStatus: 1, releaseDate: -1, _id: -1 });
 const Media = mongoose.model('Media', MediaSchema);
 export default Media; // ✅ Use ESM export

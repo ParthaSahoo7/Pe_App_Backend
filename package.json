@@ -4,14 +4,20 @@
   "type": "module",
   "main": "src/server.js",
   "scripts": {
-    "test": "jest",
-    "dev": "nodemon src/server.js"
+    "test": "node --test --test-concurrency=1 tests/*.test.js",
+    "dev": "nodemon src/server.js",
+    "check": "node scripts/check-source.js",
+    "reconcile:purchases": "node scripts/reconcile-purchases.js",
+    "reconcile:ingest": "node scripts/reconcile-ingest.js",
+    "reconcile:orders": "node scripts/expire-orders.js",
+    "deliver:pushes": "node scripts/deliver-pushes.js"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "description": "",
   "dependencies": {
+    "@apple/app-store-server-library": "^3.1.0",
     "@aws-sdk/client-mediaconvert": "^3.844.0",
     "@aws-sdk/client-s3": "^3.846.0",
     "@aws-sdk/s3-request-presigner": "^3.846.0",
@@ -29,7 +35,7 @@
     "jsonwebtoken": "^9.0.2",
     "mongoose": "^8.16.0",
     "morgan": "^1.10.0",
-    "nodemailer": "^7.0.4",
+    "nodemailer": "^10.5.0",
     "nodemon": "^3.1.10",
     "stripe": "^18.4.0",
     "uuid": "^11.1.0",
@@ -37,7 +43,7 @@
     "winston-daily-rotate-file": "^5.0.0"
   },
   "devDependencies": {
-    "jest": "^29.7.0",
+    "mongodb-memory-server": "^11.3.0",
     "supertest": "^7.0.0"
   }
 }

@@ -3,6 +3,7 @@
 import mongoose from 'mongoose';
 const { Schema } = mongoose;
 const ArtistSchema = new Schema({
+  ownerId: {type:Schema.Types.ObjectId,ref:"UserAuth"},
   name: {
     type: String,
     required: true,
@@ -35,6 +36,7 @@ const ArtistSchema = new Schema({
   },
 }, { timestamps: true });   
 
+ArtistSchema.index({ownerId:1},{unique:true,partialFilterExpression:{ownerId:{$type:"objectId"}}});
 ArtistSchema.index({ name: 1 }, { unique: true });  
 
 const Artist = mongoose.model('Artist', ArtistSchema);

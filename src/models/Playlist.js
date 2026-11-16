@@ -19,6 +19,7 @@ const PlaylistSchema = new Schema({
     type: String,
     required: true,
     trim: true,
+    maxlength: 100,
   },
   createdBy: {
     type: Schema.Types.ObjectId,
@@ -36,6 +37,7 @@ const PlaylistSchema = new Schema({
   },
   description: {
     type: String,
+    maxlength: 2000,
     trim: true,
   },
   visibility: {
@@ -54,7 +56,7 @@ const PlaylistSchema = new Schema({
 }, { timestamps: true });
 
 // Index for efficient querying by user and visibility
-PlaylistSchema.index({ userId: 1, visibility: 1 });
+PlaylistSchema.index({ createdBy: 1, isActive: 1, createdAt: -1 });
 
 const Playlist = mongoose.model('Playlist', PlaylistSchema);
 export default Playlist; // ✅ Use ESM export

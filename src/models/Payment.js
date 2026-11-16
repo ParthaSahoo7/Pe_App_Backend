@@ -11,7 +11,7 @@ const PaymentSchema = new mongoose.Schema({
     stripePaymentIntentId: {
         type: String,
         required: true,
-        index: true
+        unique: true
     },
     stripeSubscriptionId: {
         type: String,

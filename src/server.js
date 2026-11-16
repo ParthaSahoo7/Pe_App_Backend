@@ -10,6 +10,7 @@ console.log('🚀 Connecting to database...');
  console.log(`🚀 Starting server on port ${PORT}`);
 
 const startServer = async () => {
+  if (!process.env.JWT_SECRET_KEY || process.env.JWT_SECRET_KEY.length < 32) throw new Error('JWT_SECRET_KEY must contain at least 32 characters');
   console.log('Starting server...');
   logger.info('Starting server initialization...');
 

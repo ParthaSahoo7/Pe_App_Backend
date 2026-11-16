@@ -1,3 +1,6 @@
+import { publicMedia } from '../../domain/catalog.js';
+import { submitMediaJob, reconcileMedia } from './ingestService.js';
+import { createMediaGrant } from './playbackService.js';
 // const { v4: uuidv4 } = require('uuid');
 // const {
 //   S3Client,
@@ -54,6 +57,8 @@ const initiateUpload = async (userId, { filename, contentType }) => {
   const log = createRequestLogger({ userId });
   log.info(`Initiating multipart upload for file: ${filename}`);
 
+  if (!['video/mp4','video/quicktime','audio/mpeg','audio/mp4','audio/x-m4a','audio/wav','audio/x-wav'].includes(contentType))throw new Error('Unsupported media format');
+  if (typeof filename !== 'string' || filename.length > 200 || /[\\/]/.test(filename) || !/^[a-zA-Z0-9_. -]+$/.test(filename)) throw new Error('Invalid filename');
   const key = `uploads/${userId}/${uuidv4()}/${filename}`;
 
   const command = new CreateMultipartUploadCommand({
@@ -130,7 +135,8 @@ const completeUpload = async (userId, { uploadId, key, title, description, type,
     throw new Error('User not found');
   }
 
-  const uploaderType = user.role === 'admin' || user.role === 'artist' ? user.role : 'artist';
+  if(!['admin','artist'].includes(user.role))throw new Error('Approved uploader required');
+  const uploaderType=user.role;
 
   const media = new Media({
     uploadedBy: userId,
@@ -157,282 +163,9 @@ const completeUpload = async (userId, { uploadId, key, title, description, type,
 };
 
 
-const createMediaConvertJob = async (media) => {
-  const outputS3Prefix = `transcoded/${media._id}/`;
-  const settings = {
-    TimecodeConfig: { Source: 'ZEROBASED' },
-    OutputGroups: [
-      {
-        Name: 'HLS Group',
-        OutputGroupSettings: {
-          Type: 'HLS_GROUP_SETTINGS',
-          HlsGroupSettings: {
-            Destination: `s3://${process.env.AWS_S3_BUCKET}/${outputS3Prefix}`,
-            SegmentLength: 6,
-            MinSegmentLength: 0,
-          },
-        },
-        Outputs: [
-          {
-            NameModifier: '_240p',
-            VideoDescription: {
-              Width: 426,
-              Height: 240,
-              CodecSettings: {
-                Codec: 'H_264',
-                H264Settings: {
-                  RateControlMode: 'QVBR',
-                  MaxBitrate: 500000,
-                },
-              },
-            },
-            AudioDescriptions: [
-              {
-                CodecSettings: {
-                  Codec: 'AAC',
-                  AacSettings: {
-                    Bitrate: 96000,
-                    CodingMode: 'CODING_MODE_2_0',
-                    SampleRate: 48000,
-                  },
-                },
-              },
-            ],
-            ContainerSettings: {
-              Container: 'M3U8',
-              M3u8Settings: {
-                AudioFramesPerPes: 4,
-                PcrControl: 'PCR_EVERY_PES_PACKET',
-              },
-            },
-          },
-          {
-            NameModifier: '_480p',
-            VideoDescription: {
-              Width: 854,
-              Height: 480,
-              CodecSettings: {
-                Codec: 'H_264',
-                H264Settings: {
-                  RateControlMode: 'QVBR',
-                  MaxBitrate: 1000000,
-                },
-              },
-            },
-            AudioDescriptions: [
-              {
-                CodecSettings: {
-                  Codec: 'AAC',
-                  AacSettings: {
-                    Bitrate: 96000,
-                    CodingMode: 'CODING_MODE_2_0',
-                    SampleRate: 48000,
-                  },
-                },
-              },
-            ],
-            ContainerSettings: {
-              Container: 'M3U8',
-              M3u8Settings: {
-                AudioFramesPerPes: 4,
-                PcrControl: 'PCR_EVERY_PES_PACKET',
-              },
-            },
-          },
-          {
-            NameModifier: '_720p',
-            VideoDescription: {
-              Width: 1280,
-              Height: 720,
-              CodecSettings: {
-                Codec: 'H_264',
-                H264Settings: {
-                  RateControlMode: 'QVBR',
-                  MaxBitrate: 2500000,
-                },
-              },
-            },
-            AudioDescriptions: [
-              {
-                CodecSettings: {
-                  Codec: 'AAC',
-                  AacSettings: {
-                    Bitrate: 96000,
-                    CodingMode: 'CODING_MODE_2_0',
-                    SampleRate: 48000,
-                  },
-                },
-              },
-            ],
-            ContainerSettings: {
-              Container: 'M3U8',
-              M3u8Settings: {
-                AudioFramesPerPes: 4,
-                PcrControl: 'PCR_EVERY_PES_PACKET',
-              },
-            },
-          },
-          {
-            NameModifier: '_1080p',
-            VideoDescription: {
-              Width: 1920,
-              Height: 1080,
-              CodecSettings: {
-                Codec: 'H_264',
-                H264Settings: {
-                  RateControlMode: 'QVBR',
-                  MaxBitrate: 5000000,
-                },
-              },
-            },
-            AudioDescriptions: [
-              {
-                CodecSettings: {
-                  Codec: 'AAC',
-                  AacSettings: {
-                    Bitrate: 96000,
-                    CodingMode: 'CODING_MODE_2_0',
-                    SampleRate: 48000,
-                  },
-                },
-              },
-            ],
-            ContainerSettings: {
-              Container: 'M3U8',
-              M3u8Settings: {
-                AudioFramesPerPes: 4,
-                PcrControl: 'PCR_EVERY_PES_PACKET',
-              },
-            },
-          },
-          {
-            NameModifier: '_1440p',
-            VideoDescription: {
-              Width: 2560,
-              Height: 1440,
-              CodecSettings: {
-                Codec: 'H_264',
-                H264Settings: {
-                  RateControlMode: 'QVBR',
-                  MaxBitrate: 8000000,
-                },
-              },
-            },
-            AudioDescriptions: [
-              {
-                CodecSettings: {
-                  Codec: 'AAC',
-                  AacSettings: {
-                    Bitrate: 96000,
-                    CodingMode: 'CODING_MODE_2_0',
-                    SampleRate: 48000,
-                  },
-                },
-              },
-            ],
-            ContainerSettings: {
-              Container: 'M3U8',
-              M3u8Settings: {
-                AudioFramesPerPes: 4,
-                PcrControl: 'PCR_EVERY_PES_PACKET',
-              },
-            },
-          },
-          {
-            NameModifier: '_2160p',
-            VideoDescription: {
-              Width: 3840,
-              Height: 2160,
-              CodecSettings: {
-                Codec: 'H_264',
-                H264Settings: {
-                  RateControlMode: 'QVBR',
-                  MaxBitrate: 1500000,
-                },
-              },
-            },
-            AudioDescriptions: [
-              {
-                CodecSettings: {
-                  Codec: 'AAC',
-                  AacSettings: {
-                    Bitrate: 96000,
-                    CodingMode: 'CODING_MODE_2_0',
-                    SampleRate: 48000,
-                  },
-                },
-              },
-            ],
-            ContainerSettings: {
-              Container: 'M3U8',
-              M3u8Settings: {
-                AudioFramesPerPes: 4,
-                PcrControl: 'PCR_EVERY_PES_PACKET',
-              },
-            },
-          },
-        ],
-      },
-    ],
-    Inputs: [
-      {
-        FileInput: `s3://${process.env.AWS_S3_BUCKET}/${media.s3KeyOriginal}`,
-        AudioSelectors: {
-          'Audio Selector 1': {
-            DefaultSelection: 'DEFAULT',
-          },
-        },
-      },
-    ],
-  };
-
-  const params = {
-    Role: process.env.AWS_MEDIACONVERT_ROLE,
-    Settings: settings,
-    Queue: process.env.AWS_MEDIACONVERT_QUEUE,
-    UserMetadata: {
-      mediaId: media._id.toString(),
-    },
-  };
-
-  return await mediaConvert.send(new CreateJobCommand(params));
-};
-
-const saveMediaVariants = async (mediaId) => {
-  const log = createRequestLogger({ mediaId });
-  log.info(`Saving media variants and master playlist for mediaId: ${mediaId}`);
-
-  const media = await Media.findById(mediaId);
-  if (!media) throw new Error('Media not found');
-
-  // Extract original filename (e.g., 0724.mp4 → 0724)
-  const originalKey = media.s3KeyOriginal.split('/').pop(); // "0724.mp4"
-  const baseName = originalKey.replace(/\.[^/.]+$/, ''); // Remove .mp4
-
-  const baseUrl = `${process.env.AWS_S3_BUCKET_URL}/transcoded/${mediaId}`;
-
-  const variants = [
-    { resolution: '240p', streamUrl: `${baseUrl}/${baseName}_240p.m3u8`, format: 'hls', bitrate: 500 },
-    { resolution: '480p', streamUrl: `${baseUrl}/${baseName}_480p.m3u8`, format: 'hls', bitrate: 1000 },
-    { resolution: '720p', streamUrl: `${baseUrl}/${baseName}_720p.m3u8`, format: 'hls', bitrate: 2500 },
-    { resolution: '1080p', streamUrl: `${baseUrl}/${baseName}_1080p.m3u8`, format: 'hls', bitrate: 5000 },
-    { resolution: '1440p', streamUrl: `${baseUrl}/${baseName}_1440p.m3u8`, format: 'hls', bitrate: 8000 },
-    { resolution: '4K', streamUrl: `${baseUrl}/${baseName}_2160p.m3u8`, format: 'hls', bitrate: 15000 },
-  ];
-
-  for (const variant of variants) {
-    await MediaVariant.create({ mediaId, ...variant });
-    log.info(`Saved variant: ${variant.resolution}`);
-  }
-
-  media.mediaUrl = `${baseUrl}/${baseName}.m3u8`; // ✅ Master playlist
-  media.transcodingStatus = 'completed';
-  await media.save();
-
-  return variants;
-};
-
-
+// Ingest runs independently of catalog reads and uses a stable MediaConvert token.
+const createMediaConvertJob = media => submitMediaJob(media);
+const saveMediaVariants = mediaId => reconcileMedia(mediaId);
 
 const abortUpload = async (userId, uploadId, key) => {
   const log = createRequestLogger({ userId });
@@ -461,49 +194,22 @@ const abortUpload = async (userId, uploadId, key) => {
   return { message: 'Multipart upload aborted successfully' };
 };
 
-const getMediaAccessUrl = async (userId, mediaId, variantResolution) => {
-  const log = createRequestLogger({ userId });
-  log.info(`Generating media access URL for mediaId: ${mediaId}, resolution: ${variantResolution || 'original'}`);
-
-  const media = await Media.findById(mediaId);
-  if (!media || (media.visibility !== 'public' && media.uploadedBy.toString() !== userId.toString())) {
-    throw new Error('Media not found or unauthorized');
-  }
-
-  let s3Key;
-  if (variantResolution) {
-    const variant = await MediaVariant.findOne({ mediaId, resolution: variantResolution });
-    if (!variant) {
-      throw new Error('Media variant not found');
-    }
-    s3Key = variant.streamUrl.replace(`${process.env.AWS_S3_BUCKET_URL}/`, '');
-  } else {
-    s3Key = media.s3KeyOriginal;
-  }
-
-  const command = new GetObjectCommand({
-    Bucket: process.env.AWS_S3_BUCKET,
-    Key: s3Key,
-  });
-
-  const accessUrl = await getSignedUrl(s3, command, { expiresIn: 3600 });
-  log.info(`Media access URL generated for s3://${process.env.AWS_S3_BUCKET}/${s3Key}`);
-
-  return accessUrl;
-};
+const getMediaAccessUrl = async (userId, mediaId) => (await createMediaGrant(userId, mediaId)).url;
 
 const getAllMedia = async (userId, queryParams) => {
   const log = createRequestLogger({ userId });
   log.info('Fetching all media for user');
 
   const { visibility, type, genres } = queryParams;
-  const query = { };
+  const query = publicMedia();
 
-  if (visibility) query.visibility = visibility;
+  if (queryParams.search) query.title = { $regex: String(queryParams.search).slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
   if (type) query.type = type;
   if (genres) query.genres = { $in: genres.split(',') };
 
-  return await Media.find(query).populate('uploadedBy', 'username email');
+  const limit = Math.min(100, Math.max(1, Number(queryParams.limit) || 30));
+  const page = Math.max(1, Number(queryParams.page) || 1);
+  return await Media.find(query).select('-s3KeyOriginal -downloadS3Key -mediaUrl -uploadId -mediaConvertJobId -reviewNote -reviewedBy').sort({ releaseDate: -1, _id: -1 }).skip((page - 1) * limit).limit(limit).populate('uploadedBy', 'username');
 };
 
 const getAllMediaVariant = async (mediaId) => {
@@ -512,40 +218,12 @@ const getAllMediaVariant = async (mediaId) => {
 
 
 const getMediaById = async (userId, mediaId) => {
-  const log = createRequestLogger({ userId });
-  log.info(`Fetching media by ID: ${mediaId}`);
-
-  let media = await Media.findById(mediaId).populate('uploadedBy', 'username email');
-  // if (!media || (media.visibility !== 'public' && media.uploadedBy.toString() !== userId.toString())) {
-  //   throw new Error('Media not found or unauthorized');
-  // }
-
-  // Lazy transcoding check
-  if (media.transcodingStatus === 'processing' && media.mediaConvertJobId) {
-    const { Job } = await mediaConvert.send(new GetJobCommand({ Id: media.mediaConvertJobId }));
-    console.log("MediaConvert Job Status:", Job.Status);
-    
-    if (Job.Status === 'COMPLETE') {
-      if (!media.mediaUrl) {
-        await saveMediaVariants(media._id); // Populate mediaUrl + variants
-        media = await Media.findById(mediaId).populate('uploadedBy', 'username email');
-      }
-    } else if (Job.Status === 'ERROR') {
-      media.transcodingStatus = 'failed';
-      await media.save();
-      throw new Error('Media transcoding failed. Please try again later.');
-    } else {
-      throw new Error('Media is still being processed. Please check back shortly.');
-    }
-  }
-
-  // Fetch variants now that they should exist
-  const variants = await MediaVariant.find({ mediaId: media._id });
-
+  const media = await Media.findOne({ _id: mediaId, ...publicMedia() })
+    .select('-s3KeyOriginal -downloadS3Key -mediaUrl -uploadId -mediaConvertJobId -reviewNote -reviewedBy').populate('uploadedBy', 'username');
+  if (!media) throw new Error('Media not found');
+  const variants = await MediaVariant.find({ mediaId }).select('-streamUrl');
   return { media, variants };
 };
-
-
 
 const updateMedia = async (userId, mediaId, updateData) => {
   const log = createRequestLogger({ userId });
@@ -556,7 +234,7 @@ const updateMedia = async (userId, mediaId, updateData) => {
     throw new Error('Media not found or unauthorized');
   }
 
-  Object.assign(media, updateData);
+  for (const key of ['title', 'description', 'visibility', 'genres', 'tags']) { if (updateData[key] !== undefined) media[key] = updateData[key]; }
   await media.save();
   return media;
 };
@@ -604,9 +282,7 @@ const initiateThumbnailUpload = async (userId, mediaId, { filename, contentType 
   log.info(`Initiating thumbnail upload for mediaId: ${mediaId}, file: ${filename}`);
 
   const media = await Media.findById(mediaId);
-  // if (!media || media.uploadedBy.toString() !== userId.toString()) {
-  //   throw new Error('Media not found or unauthorized');
-  // }
+  if (!media || String(media.uploadedBy) !== String(userId)) throw new Error('Media not found or unauthorized');
 
   const key = `thumbnails/${userId}/${mediaId}/${uuidv4()}/${filename}`;
 
@@ -627,13 +303,11 @@ const uploadThumbnail = async (userId, mediaId, key) => {
   log.info(`Completing thumbnail upload for mediaId: ${mediaId}`);
 
   const media = await Media.findById(mediaId);
-  // if (!media || media.uploadedBy.toString() !== userId.toString()) {
-  //   throw new Error('Media not found or unauthorized');
-  // }
+  if (!media || String(media.uploadedBy) !== String(userId)) throw new Error('Media not found or unauthorized');
 
+  if(media.reviewStatus==='pending')throw new Error('Decide the review before changing artwork');
+  if (!key.startsWith(`thumbnails/${userId}/${mediaId}/`)) throw new Error('Invalid thumbnail key');
   const thumbnailUrl = `${process.env.AWS_S3_BUCKET_URL}/${key}`;
-  console.log(`Thumbnail URL: ${thumbnailUrl}`);
-  console.log("BUCKET URL:", process.env.AWS_S3_BUCKET_URL);
   media.thumbnailUrl = thumbnailUrl;
   await media.save();
 
