@@ -384,7 +384,11 @@ const verifyEmail = async (req, res) => {
 
         const newOtp = generate6DigitToken();
         await saveEmailVerificationToken(userId, newOtp);
-        await sendVerificationEmail(user.email, newOtp);
+        try {
+          await sendVerificationEmail(user.email, newOtp);
+        } catch (mailErr) {
+          log.error(`Failed to send verification email on expiry: ${mailErr.message}`);
+        }
 
         log.warn("Expired OTP: previous token deleted and new one sent.");
         return res.status(400).json(
