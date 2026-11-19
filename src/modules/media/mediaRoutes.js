@@ -25,7 +25,7 @@ router.post(
   '/initiate-thumbnail-upload',
   authorizeUser, requireRole('admin'),
   [
-    check('mediaId', 'Media ID is required').isMongoId(),
+    check('mediaId', 'Media ID must be valid if provided').optional().isMongoId(),
     check('filename', 'Filename is required').notEmpty(),
     check('contentType', 'Content Type is required').notEmpty(),
   ],

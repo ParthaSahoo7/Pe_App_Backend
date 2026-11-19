@@ -17,7 +17,31 @@ const text=(value,name,max,required=false)=>{if(typeof value!=='string'||value.l
 const page=req=>Math.max(1,Math.min(1000,parseInt(req.query.page,10)||1));
 const safeFields='-s3KeyOriginal -downloadS3Key -downloadRenditions -uploadId -mediaConvertJobId -mediaUrl';
 async function creator(req){if(req.user.role==='admin')return; if(req.user.role!=='artist'||!await Artist.exists({ownerId:req.user.userId,isActive:true}))throw httpError(403,'An approved artist account is required.');}
-async function transaction(req,actionName,target,fn){return mongoose.connection.transaction(async session=>{const result=await fn(session);await Audit.create([{actor:req.user.userId,action:actionName,target:String(target),fields:[],details:{note:typeof req.body.note==='string'?req.body.note.slice(0,3000):undefined,revision:req.body.revision}}],{session});return result;}).catch(error=>{if(error.code===11000)throw httpError(409,'An artist name or application already exists. Refresh and check the details.');throw error;});}
+async function transaction(req, actionName, target, fn) {
+  return mongoose.connection.transaction(async session => {
+    const result = await fn(session);
+    const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || req.ip;
+    const userAgent = req.headers['user-agent'] || undefined;
+    await Audit.create([{
+      actor: req.user.userId,
+      action: actionName,
+      target: String(target),
+      targetType: typeof actionName === 'string' ? actionName.split('.')[0] : 'studio',
+      targetTitle: result?.title || result?.stageName || result?.name || undefined,
+      fields: [],
+      ip: clientIp,
+      userAgent,
+      details: {
+        note: typeof req.body.note === 'string' ? req.body.note.slice(0, 3000) : undefined,
+        revision: req.body.revision,
+      },
+    }], { session });
+    return result;
+  }).catch(error => {
+    if (error.code === 11000) throw httpError(409, 'An artist name or application already exists. Refresh and check the details.');
+    throw error;
+  });
+}
 router.get('/me',action(async(req,res)=>res.json({data:{role:req.user.role,application:await Application.findOne({userId:req.user.userId}).lean(),artist:await Artist.findOne({ownerId:req.user.userId}).select('name bio isActive').lean()}})));
 router.put('/application',action(async(req,res)=>{
  if(req.user.role==='admin')throw httpError(400,'Administrators do not need to apply.');

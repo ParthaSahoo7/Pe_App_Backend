@@ -1,7 +1,8 @@
 import express from 'express';
 import { check } from 'express-validator';
 import authorizeUser, { requireRole } from '../../middlewares/authorizeUser.js';
-import storeController from './storeController.js'
+import storeController from './storeController.js';
+import { cacheMiddleware } from '../../utils/cache.js';
 // Define the router
 const router = express.Router();
 
@@ -40,12 +41,14 @@ router.delete(
 router.get(
   '/products',
   authorizeUser,
+  cacheMiddleware(45, 'store:products'),
   storeController.getAllProductsController
 );
 // get product by id
 router.get(
   '/product/:id',
   authorizeUser,
+  cacheMiddleware(45, 'store:product'),
   storeController.getProductByIdController
 );
 
@@ -91,7 +94,36 @@ router.get(
   storeController.getOrderByIdController
 );
 
+// Coupons & promo codes
+router.get(
+  '/coupons',
+  authorizeUser,
+  storeController.getCouponsController
+);
+router.post(
+  '/apply-coupon',
+  authorizeUser,
+  [
+    check('code', 'Coupon code is required').notEmpty(),
+  ],
+  storeController.validateCouponController
+);
 
+// Product reviews & ratings
+router.get(
+  '/product/:id/reviews',
+  authorizeUser,
+  storeController.getProductReviewsController
+);
+router.post(
+  '/product/:id/reviews',
+  authorizeUser,
+  [
+    check('rating', 'Rating must be 1 to 5').isInt({ min: 1, max: 5 }).toInt(),
+    check('comment', 'Review comment is required').notEmpty(),
+  ],
+  storeController.addProductReviewController
+);
 
 // export the router
 export default router;

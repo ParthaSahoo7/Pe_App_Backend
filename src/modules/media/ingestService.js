@@ -15,7 +15,7 @@ export function mediaJobSettings(media, bucket) {
 }
 export async function submitMediaJob(media) {
  if (!process.env.AWS_S3_BUCKET || !process.env.AWS_MEDIACONVERT_ROLE) throw new Error('Media ingest is not configured.');
- return client().send(new CreateJobCommand({ ClientRequestToken: String(media._id), Role: process.env.AWS_MEDIACONVERT_ROLE, Queue: process.env.AWS_MEDIACONVERT_QUEUE, UserMetadata: { mediaId: String(media._id) }, Settings: mediaJobSettings(media, process.env.AWS_S3_BUCKET) }));
+ return client().send(new CreateJobCommand({ ClientRequestToken: `${String(media._id)}-${Date.now()}`, Role: process.env.AWS_MEDIACONVERT_ROLE, Queue: process.env.AWS_MEDIACONVERT_QUEUE, UserMetadata: { mediaId: String(media._id) }, Settings: mediaJobSettings(media, process.env.AWS_S3_BUCKET) }));
 }
 export async function reconcileMedia(id) {
  const media = await Media.findById(id); if (!media || media.transcodingStatus === 'completed') return;

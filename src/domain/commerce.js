@@ -8,9 +8,9 @@ export function cents(value) {
 }
 export function orderLines(items) {
  if (!items.length) throw Object.assign(new Error('Cart is empty.'), { status: 400 });
- return items.map(({ product, quantity: q }) => {
+ return items.map(({ product, quantity: q, size, color }) => {
   quantity(q);
   if (!product || product.isActive === false || product.stock < q) throw Object.assign(new Error('A product is unavailable.'), { status: 409 });
-  return { product: product._id, title: product.name, quantity: q, unitPriceCents: cents(product.price) };
+  return { product: product._id, title: product.name, quantity: q, unitPriceCents: cents(product.price), size: size || '', color: color || '' };
  });
 }

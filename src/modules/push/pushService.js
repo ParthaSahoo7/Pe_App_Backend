@@ -2,13 +2,18 @@ import Follow from '../../models/UserFollowArtist.js';
 import Device from '../../models/PushDevice.js';
 import Delivery from '../../models/PushDelivery.js';
 import Preferences from '../../models/ExperiencePreferences.js';
-const preference=category=>category==='orders'?'orderNotifications':'releaseNotifications';
+const preference=category=>{
+ if(category==='orders')return 'orderNotifications';
+ if(category==='broadcast')return null;
+ return 'releaseNotifications';
+};
 export async function queuePush({eventKey,category,title,body,data,userId,artistIds}){
  if(process.env.PUSH_ENABLED!=='true')return {queued:0};
  let queued=0;
  for await(const device of Device.find({...(userId?{userId}:{}),expiresAt:{$gt:new Date()}}).cursor()){
   if(artistIds&&!await Follow.exists({userId:device.userId,artistId:{$in:artistIds},isActive:true}))continue;
-  if(!await Preferences.exists({userId:device.userId,[preference(category)]:true}))continue;
+  const prefKey=preference(category);
+  if(prefKey&&!await Preferences.exists({userId:device.userId,[prefKey]:true}))continue;
   const result=await Delivery.updateOne({eventKey,token:device.token},{$setOnInsert:{userId:device.userId,category,title,body,data,...(artistIds?{audienceArtistIds:artistIds}:{}),status:'queued',attempts:0,nextAttempt:new Date(),expiresAt:new Date(Date.now()+86400000)}},{upsert:true});queued+=result.upsertedCount;
  }
  return {queued};
@@ -26,7 +31,8 @@ export async function deliverPushes(){
   if(!job)break;
   try{
    const valid=await Device.exists({token:job.token,userId:job.userId,expiresAt:{$gt:new Date()}});
-   const optedIn=await Preferences.exists({userId:job.userId,[preference(job.category)]:true});
+   const prefKey=preference(job.category);
+   const optedIn=!prefKey||await Preferences.exists({userId:job.userId,[prefKey]:true});
    const following=!job.audienceArtistIds?.length||!!await Follow.exists({userId:job.userId,artistId:{$in:job.audienceArtistIds},isActive:true});
    if(!valid||!optedIn||!following){await Delivery.updateOne({_id:job.id},{$set:{status:'failed'}});continue;}
    let receipt;

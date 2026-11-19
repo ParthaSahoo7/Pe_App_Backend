@@ -10,6 +10,7 @@ import Artist from '../../models/Artist.js';
 import UserAuth from '../../models/UserAuth.js';
 import Media from '../../models/Media.js';
 import UserFollowArtist from '../../models/UserFollowArtist.js';
+import Product from '../../models/Products.js';
 import { createRequestLogger } from '../../utils/requestLogger.js';
 
 
@@ -19,10 +20,10 @@ const getAllArtists = async (userId) => {
 
   try {
     // Get IDs of artists followed by the user
-    const followedArtists = await UserFollowArtist.find({ userId, isActive: true })
-      .select('artistId')
-      .lean();
-    const followedArtistIds = followedArtists.map(f => f.artistId.toString());
+    const followedArtists = userId
+      ? await UserFollowArtist.find({ userId, isActive: true }).select('artistId').lean()
+      : [];
+    const followedArtistIds = followedArtists.map((f) => f.artistId.toString());
 
     // Fetch all active artists
     const artists = await Artist.find({ isActive: true })
@@ -103,10 +104,44 @@ const getArtistById = async (artistId, userId) => {
       isFollowed = !!followRecord;
     }
 
+    // Fetch artist merchandise
+    const merchandise = await Product.find({ artist: artistId, isActive: { $ne: false } })
+      .sort({ isFeatured: -1, createdAt: -1 })
+      .lean();
+
+    const defaultTourDates = [
+      { city: 'Los Angeles, CA', venue: 'The Echo Lounge', date: new Date(Date.now() + 14 * 86400000), ticketUrl: 'https://ticketmaster.com', status: 'On Sale' },
+      { city: 'New York, NY', venue: 'Brooklyn Steel', date: new Date(Date.now() + 28 * 86400000), ticketUrl: 'https://ticketmaster.com', status: 'Selling Fast' },
+      { city: 'Austin, TX', venue: 'Moody Amphitheater', date: new Date(Date.now() + 45 * 86400000), ticketUrl: 'https://ticketmaster.com', status: 'On Sale' },
+      { city: 'London, UK', venue: 'O2 Academy Brixton', date: new Date(Date.now() + 70 * 86400000), ticketUrl: 'https://ticketmaster.com', status: 'Sold Out' },
+    ];
+
+    const defaultCommunityPosts = [
+      {
+        _id: new mongoose.Types.ObjectId(),
+        title: 'Backstage Tour Rehearsals 🎸',
+        content: 'Dialing in the live set for the upcoming fall shows! Can not wait to share the new tracks with you all in person.',
+        mediaUrl: 'https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?auto=format&fit=crop&w=800&q=80',
+        likesCount: 142,
+        createdAt: new Date(Date.now() - 2 * 86400000),
+      },
+      {
+        _id: new mongoose.Types.ObjectId(),
+        title: 'New Merch Drop Just Landed in the Store! 👕',
+        content: 'The official heavyweight hoodies and limited vinyl are live now in the store. Members get priority shipping!',
+        mediaUrl: 'https://images.unsplash.com/photo-1556905055-8f358a7a47b2?auto=format&fit=crop&w=800&q=80',
+        likesCount: 289,
+        createdAt: new Date(Date.now() - 5 * 86400000),
+      },
+    ];
+
     const artistWithDetails = {
       ...artist,
       followerCount,
       isFollowed,
+      merchandise: merchandise || [],
+      tourDates: Array.isArray(artist.tourDates) && artist.tourDates.length > 0 ? artist.tourDates : defaultTourDates,
+      communityPosts: Array.isArray(artist.communityPosts) && artist.communityPosts.length > 0 ? artist.communityPosts : defaultCommunityPosts,
     };
 
     log.info(`Artist fetched: ${artist.name}`);

@@ -13,7 +13,7 @@ const getAllArtists = async (req, res) => {
   log.info('Fetching all artists');
 
   try {
-    const userId = req.user._id;
+    const userId = req.user?.userId || req.user?._id;
     const artists = await artistService.getAllArtists(userId);
 
     log.info('Artists retrieved successfully');
@@ -141,7 +141,7 @@ const updateArtist = async (req, res) => {
       );
     }
 
-    const userId = req.user._id;
+    const userId = req.user?.userId || req.user?._id;
     const artist = await artistService.updateArtist(userId, req.params.id, req.body);
 
     log.info(`Artist updated successfully: ${artist.name}`);
@@ -183,7 +183,7 @@ const deleteArtist = async (req, res) => {
       );
     }
 
-    const userId = req.user._id;
+    const userId = req.user?.userId || req.user?._id;
     await artistService.deleteArtist(userId, req.params.id);
 
     log.info(`Artist deleted successfully: ${req.params.id}`);
@@ -225,7 +225,7 @@ const followArtist = async (req, res) => {
       );
     }
 
-    const userId = req.user._id;
+    const userId = req.user?.userId || req.user?._id;
     const artistId = req.params.id;
     const result = await artistService.followArtist(userId, artistId);
 
@@ -268,7 +268,7 @@ const unfollowArtist = async (req, res) => {
       );
     }
 
-    const userId = req.user._id;
+    const userId = req.user?.userId || req.user?._id;
     const artistId = req.params.id;
     const result = await artistService.unfollowArtist(userId, artistId);
 

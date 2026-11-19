@@ -9,6 +9,8 @@ const CartSchema = new Schema({
       required: true,
     },
     quantity: { type: Number, required: true, min: 1 },
+    size: { type: String, default: '' },
+    color: { type: String, default: '' },
   }],
   user: {
     type: mongoose.Schema.Types.ObjectId,

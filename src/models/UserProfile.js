@@ -48,6 +48,15 @@ const UserProfileSchema = new mongoose.Schema({
     socialLinks: {
         type: Object,
         default: {}
+    },
+    loyaltyPoints: {
+        type: Number,
+        default: 100
+    },
+    loyaltyTier: {
+        type: String,
+        enum: ['Bronze', 'Silver', 'Gold', 'VIP Platinum'],
+        default: 'Bronze'
     }
 },{timestamps:true});
 

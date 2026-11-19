@@ -34,6 +34,20 @@ const ArtistSchema = new Schema({
     type: Boolean,
     default: true, 
   },
+  tourDates: [{
+    city: { type: String, required: true },
+    venue: { type: String, required: true },
+    date: { type: Date, required: true },
+    ticketUrl: { type: String, default: '' },
+    status: { type: String, enum: ['On Sale', 'Selling Fast', 'Sold Out'], default: 'On Sale' }
+  }],
+  communityPosts: [{
+    title: { type: String, required: true },
+    content: { type: String, required: true },
+    mediaUrl: { type: String, default: '' },
+    likesCount: { type: Number, default: 0 },
+    createdAt: { type: Date, default: Date.now }
+  }],
 }, { timestamps: true });   
 
 ArtistSchema.index({ownerId:1},{unique:true,partialFilterExpression:{ownerId:{$type:"objectId"}}});

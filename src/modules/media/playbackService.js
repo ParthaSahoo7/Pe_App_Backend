@@ -25,9 +25,26 @@ export async function createMediaGrant(userId, mediaId, { download = false, qual
   const rendition=(download||(!process.env.MEDIA_CDN_URL&&media.type==='movie'))?chooseDownloadRendition(downloadRenditions(media,entitlements.capabilities),!download&&streamQuality==='data-saver'?'small':quality):null;
   if((download||(!process.env.MEDIA_CDN_URL&&media.type==='movie'))&&!rendition)throw httpError(409,'This download quality is not available for your plan.','RENDITION_NOT_READY');
   if (download || !process.env.MEDIA_CDN_URL) {
-    if (!(rendition?.key||media.downloadS3Key) || !(rendition?.mimeType||media.downloadMimeType)) throw httpError(409, 'A playable download rendition is not ready.', 'RENDITION_NOT_READY');
-    url = await getSignedUrl(s3, new GetObjectCommand({ Bucket: process.env.AWS_S3_BUCKET, Key: rendition?.key||media.downloadS3Key }), { expiresIn });
-    mimeType = rendition?.mimeType||media.downloadMimeType;
+    if (!download && (media.mediaUrl || media.streamUrl)) {
+      url = media.streamUrl || media.mediaUrl;
+      mimeType = media.downloadMimeType || (media.type === 'movie' ? 'video/mp4' : 'audio/mpeg');
+    } else {
+      let playableKey = rendition?.key || media.downloadS3Key;
+      let playableMime = rendition?.mimeType || media.downloadMimeType;
+      if (!playableKey && media.s3KeyOriginal) {
+        playableKey = media.s3KeyOriginal;
+        playableMime = media.type === 'movie' ? 'video/mp4' : 'audio/mpeg';
+      }
+      if (!playableKey && (media.mediaUrl || media.streamUrl)) {
+        url = media.streamUrl || media.mediaUrl;
+        mimeType = playableMime || (media.type === 'movie' ? 'video/mp4' : 'audio/mpeg');
+      } else if (!playableKey || !playableMime) {
+        throw httpError(409, 'A playable download rendition is not ready.', 'RENDITION_NOT_READY');
+      } else {
+        url = await getSignedUrl(s3, new GetObjectCommand({ Bucket: process.env.AWS_S3_BUCKET, Key: playableKey }), { expiresIn });
+        mimeType = playableMime;
+      }
+    }
   } else {
     if (!process.env.CLOUDFRONT_KEY_PAIR_ID || !process.env.CLOUDFRONT_PRIVATE_KEY) throw httpError(503, 'Media delivery is not configured.');
     const base = process.env.MEDIA_CDN_URL.replace(/\/$/, '');

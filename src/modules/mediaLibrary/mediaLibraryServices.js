@@ -15,12 +15,12 @@ import { createRequestLogger } from '../../utils/requestLogger.js';
 import UserProfile from '../../models/UserProfile.js';
 import UserAuth from '../../models/UserAuth.js';
 
-const createPlaylist = async (userId, { name, description, mediaItems, thumbnailUrl }) => {
+const createPlaylist = async (userId, { name, description, mediaItems, thumbnailUrl, visibility }) => {
   const log = createRequestLogger({ userId });
   log.info(`Creating playlist: ${name}`);
 
-  if (mediaItems) {
-    const mediaExists = await Media.find({ _id: { $in: mediaItems }, ...publicMedia() });
+  if (mediaItems && mediaItems.length > 0) {
+    const mediaExists = await Media.find({ _id: { $in: mediaItems }, isDeleted: { $ne: true } });
     if (mediaExists.length !== mediaItems.length) {
       throw new Error('One or more media items not found');
     }
@@ -30,43 +30,48 @@ const createPlaylist = async (userId, { name, description, mediaItems, thumbnail
   if (!user) {
     throw new Error('User not found');
   }
-  console.log("user", user.role);
 
   const playlist = new Playlist({
     name,
     createdBy: userId,
     creatorType: user.role,
-    mediaItems: mediaItems || [],
-    description,
+    description: description || '',
     thumbnailUrl: thumbnailUrl || '',
+    visibility: visibility || 'public',
     mediaItems: mediaItems || [],
   });
 
   await playlist.save();
   log.info(`Playlist created: ${playlist._id}`);
-  return (await playlist.populate({ path: 'mediaItems', select: 'title type thumbnailUrl', match: publicMedia() })).populate('createdBy', 'username');
+  return (await playlist.populate({ path: 'mediaItems', select: 'title type thumbnailUrl duration', match: { isDeleted: { $ne: true } } })).populate('createdBy', 'username');
 };
 
 const getUserPlaylists = async (userId, queryParams, log) => {
   log.info('Fetching user playlists');
 
+  const user = await UserAuth.findById(userId);
+  const isAdmin = user?.role === 'admin';
+
   const query = {
     isActive: true,
-    $or: [
+  };
+
+  if (!isAdmin) {
+    query.$or = [
       { createdBy: userId },
       {
         creatorType: { $in: ['admin', 'artist'] },
         visibility: 'public'
       }
-    ]
-  };
+    ];
+  }
 
   if (queryParams?.visibility) {
     query.visibility = queryParams.visibility;
   }
 
   const playlists = await Playlist.find(query)
-    .populate({ path: 'mediaItems', select: 'title type thumbnailUrl', match: publicMedia() })
+    .populate({ path: 'mediaItems', select: 'title type thumbnailUrl duration streamUrl mediaUrl', match: { isDeleted: { $ne: true } } })
     .populate('createdBy', 'username')
     .sort({ createdAt: -1 }).limit(100);
 
@@ -76,21 +81,24 @@ const getUserPlaylists = async (userId, queryParams, log) => {
 const getPlaylistById = async (userId, playlistId, log) => {
   log.info(`Fetching playlist: ${playlistId}`);
 
+  const user = await UserAuth.findById(userId);
+  const isAdmin = user?.role === 'admin';
+
   const playlist = await Playlist.findOne({ _id: playlistId, isActive: true })
-    .populate({ path: 'mediaItems', select: 'title type thumbnailUrl', match: publicMedia() })
+    .populate({ path: 'mediaItems', select: 'title type thumbnailUrl duration streamUrl mediaUrl isPublished transcodingStatus', match: { isDeleted: { $ne: true } } })
     .populate('createdBy', 'username');
 
   if (!playlist) {
     throw new Error('Playlist not found');
   }
 
-  const isOwner = playlist.createdBy._id.toString() === userId.toString();
+  const isOwner = playlist.createdBy?._id?.toString() === userId.toString();
   const isPublicFromAdminOrArtist = (
     ['admin', 'artist'].includes(playlist.creatorType) &&
     playlist.visibility === 'public'
   );
 
-  if (!isOwner && !isPublicFromAdminOrArtist) {
+  if (!isAdmin && !isOwner && !isPublicFromAdminOrArtist) {
     throw new Error('Unauthorized or playlist not found');
   }
 
@@ -101,58 +109,63 @@ const updatePlaylist = async (userId, playlistId, updateData) => {
   const log = createRequestLogger({ userId });
   log.info(`Updating playlist: ${playlistId}`);
 
+  const user = await UserAuth.findById(userId);
+  const isAdmin = user?.role === 'admin';
+
   const playlist = await Playlist.findById(playlistId);
   if (
     !playlist ||
-    playlist.creatorType !== 'user' ||
-    playlist.createdBy.toString() !== userId.toString()
+    (!isAdmin && playlist.createdBy.toString() !== userId.toString())
   ) {
     throw new Error('Playlist not found or unauthorized');
   }
 
-
-  for (const key of ['name', 'description', 'thumbnailUrl']) if (updateData[key] !== undefined) playlist[key] = updateData[key];
+  for (const key of ['name', 'description', 'thumbnailUrl', 'visibility']) {
+    if (updateData[key] !== undefined) playlist[key] = updateData[key];
+  }
   await playlist.save();
-  return playlist.populate({ path: 'mediaItems', select: 'title type thumbnailUrl', match: publicMedia() });
+  return playlist.populate({ path: 'mediaItems', select: 'title type thumbnailUrl duration', match: { isDeleted: { $ne: true } } });
 };
 
 const addMediaToPlaylist = async (userId, playlistId, mediaId) => {
   const log = createRequestLogger({ userId });
   log.info(`Adding media ${mediaId} to playlist ${playlistId}`);
 
-  const playlist = await Playlist.findById(playlistId);
+  const user = await UserAuth.findById(userId);
+  const isAdmin = user?.role === 'admin';
 
+  const playlist = await Playlist.findById(playlistId);
   if (
     !playlist ||
-    playlist.creatorType !== 'user' ||
-    playlist.createdBy.toString() !== userId.toString()
+    (!isAdmin && playlist.createdBy.toString() !== userId.toString())
   ) {
     throw new Error('Playlist not found or unauthorized');
   }
 
-  const media = await Media.findOne({ _id: mediaId, ...publicMedia() });
+  const media = await Media.findOne({ _id: mediaId, isDeleted: { $ne: true } });
   if (!media) {
     throw new Error('Media not found');
   }
 
-  if (!playlist.mediaItems.includes(mediaId)) {
+  if (!playlist.mediaItems.some(id => id.toString() === mediaId.toString())) {
     playlist.mediaItems.push(mediaId);
     await playlist.save();
   }
 
-  return (await playlist.populate({ path: 'mediaItems', select: 'title type thumbnailUrl', match: publicMedia() })).populate('createdBy', 'username');
+  return (await playlist.populate({ path: 'mediaItems', select: 'title type thumbnailUrl duration', match: { isDeleted: { $ne: true } } })).populate('createdBy', 'username');
 };
 
 const removeMediaFromPlaylist = async (userId, playlistId, mediaId) => {
   const log = createRequestLogger({ userId });
   log.info(`Removing media ${mediaId} from playlist ${playlistId}`);
 
-  const playlist = await Playlist.findById(playlistId);
+  const user = await UserAuth.findById(userId);
+  const isAdmin = user?.role === 'admin';
 
+  const playlist = await Playlist.findById(playlistId);
   if (
     !playlist ||
-    playlist.creatorType !== 'user' ||
-    playlist.createdBy.toString() !== userId.toString()
+    (!isAdmin && playlist.createdBy.toString() !== userId.toString())
   ) {
     throw new Error('Playlist not found or unauthorized');
   }
@@ -168,19 +181,20 @@ const removeMediaFromPlaylist = async (userId, playlistId, mediaId) => {
   playlist.mediaItems.splice(index, 1);
   await playlist.save();
 
-  return playlist.populate({ path: 'mediaItems', select: 'title type thumbnailUrl', match: publicMedia() });
+  return playlist.populate({ path: 'mediaItems', select: 'title type thumbnailUrl duration', match: { isDeleted: { $ne: true } } });
 };
 
 const deletePlaylist = async (userId, playlistId) => {
   const log = createRequestLogger({ userId });
   log.info(`Deleting playlist: ${playlistId}`);
 
-  const playlist = await Playlist.findById(playlistId);
+  const user = await UserAuth.findById(userId);
+  const isAdmin = user?.role === 'admin';
 
+  const playlist = await Playlist.findById(playlistId);
   if (
     !playlist ||
-    playlist.creatorType !== 'user' ||
-    playlist.createdBy.toString() !== userId.toString()
+    (!isAdmin && playlist.createdBy.toString() !== userId.toString())
   ) {
     throw new Error('Playlist not found or unauthorized');
   }

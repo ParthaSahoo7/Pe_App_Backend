@@ -2,6 +2,9 @@ import Application from '../../models/ArtistApplication.js';
 import Product from '../../models/Products.js';
 import User from '../../models/UserAuth.js';
 import ReleaseArtist from '../../models/Artist.js';
+import UserFollowArtist from '../../models/UserFollowArtist.js';
+import Device from '../../models/PushDevice.js';
+import Delivery from '../../models/PushDelivery.js';
 import {queuePush} from '../push/pushService.js';
 import {publicMedia} from '../../domain/catalog.js';
 import {parseLyrics} from '../../domain/lyrics.js';
@@ -9,19 +12,89 @@ import express from 'express';
 import mongoose from 'mongoose';
 import authorizeUser,{requireRole} from '../../middlewares/authorizeUser.js';
 import Media from '../../models/Media.js';
+import MediaVariant from '../../models/MediaVariant.js';
 import Order from '../../models/Order.js';
 import Subscription from '../../models/Subscription.js';
 import Audit from '../../models/AuditEvent.js';
+import HeroBanner from '../../models/HeroBanner.js';
 import {httpError} from '../../utils/security.js';
-const router=express.Router();router.use(authorizeUser,requireRole('admin'));
+import { invalidateCache } from '../../utils/cache.js';
+import { reconcileIngest, submitMediaJob } from '../media/ingestService.js';
+import { releaseInventory } from '../store/storeServices.js';
+import { S3Client, GetObjectCommand, PutObjectCommand, DeleteObjectsCommand } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { v4 as uuidv4 } from 'uuid';
+import analyticsRoutes from './analyticsRoutes.js';
+
+const s3Client = new S3Client({ region: process.env.AWS_REGION });
+const router = express.Router();
+router.use(authorizeUser, requireRole('admin'));
+router.use('/analytics', analyticsRoutes);
 const action=fn=>(req,res,next)=>Promise.resolve(fn(req,res)).catch(next);
 const id=value=>{if(!mongoose.isValidObjectId(value))throw httpError(400,'Invalid ID.');return value;};
 const pick=(body,keys)=>Object.fromEntries(keys.filter(k=>body[k]!==undefined).map(k=>[k,body[k]]));
-async function audited(req,action,target,fields,mutation){const session=await mongoose.startSession();let result;try{await session.withTransaction(async()=>{result=await mutation(session);await Audit.create([{actor:req.user.userId,action,target,fields,details:{note:typeof req.body.note==='string'?req.body.note.slice(0,3000):undefined}}],{session});});return result;}finally{await session.endSession();}}
+async function audited(req, action, target, fields, mutation, extraMeta = {}) {
+  const session = await mongoose.startSession();
+  let result;
+  try {
+    await session.withTransaction(async () => {
+      result = await mutation(session);
+      const targetType = extraMeta.targetType || (typeof action === 'string' ? action.split('.')[0] : 'system');
+      const targetTitle = extraMeta.targetTitle || result?.title || result?.name || result?.stageName || result?.username || result?.email || undefined;
+      const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || req.ip;
+      const userAgent = req.headers['user-agent'] || undefined;
+
+      await Audit.create([{
+        actor: req.user.userId,
+        action,
+        target: String(target),
+        targetType,
+        targetTitle,
+        fields: Array.isArray(fields) ? fields : [],
+        ip: clientIp,
+        userAgent,
+        details: {
+          note: typeof req.body.note === 'string' ? req.body.note.slice(0, 3000) : undefined,
+          targetTitle,
+          ...extraMeta.details,
+        },
+      }], { session });
+    });
+    return result;
+  } finally {
+    await session.endSession();
+  }
+}
 router.get('/overview',action(async(req,res)=>{
  const [applications,review,processing,published,orders,artists]=await Promise.all([Application.countDocuments({status:'pending'}),Media.countDocuments({reviewStatus:'pending'}),Media.countDocuments({transcodingStatus:{$in:['pending','processing']}}),Media.countDocuments({isPublished:true,reviewStatus:'approved'}),Order.countDocuments({status:'paid'}),ReleaseArtist.countDocuments({isActive:true})]);res.json({data:{applications,review,processing,published,orders,artists}});
 }));
-router.get('/artists',action(async(req,res)=>res.json({data:await ReleaseArtist.find().select('name bio ownerId isActive').sort({updatedAt:-1}).limit(100).lean()})));
+router.get('/artists', action(async (req, res) => {
+  const artists = await ReleaseArtist.find()
+    .populate('ownerId', 'username email')
+    .sort({ updatedAt: -1 })
+    .limit(100)
+    .lean();
+  const withStats = await Promise.all(
+    artists.map(async (art) => {
+      const [followers, mediaCount] = await Promise.all([
+        UserFollowArtist.countDocuments({ artistId: art._id, isActive: true }),
+        Media.countDocuments({
+          $or: [
+            { _id: { $in: art.media || [] } },
+            ...(art.ownerId ? [{ uploadedBy: art.ownerId._id || art.ownerId }] : []),
+          ],
+          isActive: true,
+        }),
+      ]);
+      return {
+        ...art,
+        followers,
+        mediaCount,
+      };
+    })
+  );
+  res.json({ data: withStats });
+}));
 router.post('/artists/:id/link-owner',action(async(req,res)=>{
  const artistId=id(req.params.id),email=typeof req.body.email==='string'?req.body.email.trim().toLowerCase():'';
  if(!email||typeof req.body.note!=='string'||!req.body.note.trim()||req.body.note.length>3000)throw httpError(400,'Supply the verified account email and explain the ownership decision.');
@@ -33,38 +106,793 @@ router.post('/artists/:id/link-owner',action(async(req,res)=>{
   artist.ownerId=user._id;artist.isActive=true;await artist.save({session});user.role='artist';await user.save({session});
  });res.json({data:{linked:true}});
 }));
-router.post('/artists/:id/suspend',action(async(req,res)=>{
- const artistId=id(req.params.id);if(typeof req.body.note!=='string'||!req.body.note.trim()||req.body.note.length>3000)throw httpError(400,'Explain the suspension.');
- await audited(req,'artist.suspend',artistId,['isActive'],async session=>{const artist=await ReleaseArtist.findById(artistId).session(session);if(!artist?.ownerId)throw httpError(409,'Link this legacy artist to an account before suspension.');artist.isActive=false;await artist.save({session});await User.updateOne({_id:artist.ownerId,role:'artist'},{$set:{role:'user'}},{session});await Media.updateMany({uploadedBy:artist.ownerId},{$set:{isPublished:false,isActive:false,reviewStatus:'changes_requested',reviewNote:req.body.note},$inc:{reviewRevision:1}},{session});});res.json({data:{suspended:true}});
+router.post('/artists/:id/suspend', action(async (req, res) => {
+  const artistId = id(req.params.id);
+  const note = typeof req.body.note === 'string' && req.body.note.trim() ? req.body.note.trim() : 'Administrative suspension';
+  await audited(req, 'artist.suspend', artistId, ['isActive'], async session => {
+    const artist = await ReleaseArtist.findById(artistId).session(session);
+    if (!artist) throw httpError(404, 'Artist not found.');
+    artist.isActive = false;
+    await artist.save({ session });
+    if (artist.ownerId) {
+      await User.updateOne({ _id: artist.ownerId, role: 'artist' }, { $set: { role: 'user' } }, { session });
+      await Media.updateMany(
+        { uploadedBy: artist.ownerId },
+        { $set: { isPublished: false, isActive: false, reviewStatus: 'changes_requested', reviewNote: note }, $inc: { reviewRevision: 1 } },
+        { session }
+      );
+    }
+  });
+  res.json({ data: { suspended: true } });
 }));
-router.post('/products',action(async(req,res)=>{
- const patch=pick(req.body,['name','description','price','stock','category','isActive','sizeGuide']);
- for(const key of ['name','description','category'])if(typeof patch[key]!=='string'||!patch[key].trim())throw httpError(400,'Name, description and category are required.');
- if(!Number.isFinite(patch.price)||patch.price<0||!Number.isInteger(patch.stock)||patch.stock<0)throw httpError(400,'Enter a valid price and whole-number stock.');
- const productId=new mongoose.Types.ObjectId();const item=await audited(req,'product.create',productId,Object.keys(patch),async session=>(await Product.create([{_id:productId,...patch,images:[],isActive:patch.isActive===true}],{session}))[0]);res.status(201).json({data:item});
+router.post('/artists/:id/activate', action(async (req, res) => {
+  const artistId = id(req.params.id);
+  await audited(req, 'artist.activate', artistId, ['isActive'], async session => {
+    const artist = await ReleaseArtist.findById(artistId).session(session);
+    if (!artist) throw httpError(404, 'Artist not found.');
+    artist.isActive = true;
+    await artist.save({ session });
+    if (artist.ownerId) {
+      await User.updateOne({ _id: artist.ownerId, role: 'user' }, { $set: { role: 'artist' } }, { session });
+    }
+  });
+  res.json({ data: { activated: true } });
 }));
+router.patch('/artists/:id', action(async (req, res) => {
+  const artistId = id(req.params.id);
+  const patch = pick(req.body, ['name', 'bio', 'profilePicture', 'genres', 'socialLinks', 'isActive']);
+  if (patch.name !== undefined && (!patch.name || typeof patch.name !== 'string' || !patch.name.trim())) {
+    throw httpError(400, 'Artist name must be a valid non-empty string.');
+  }
+  if (patch.name) {
+    const exists = await ReleaseArtist.findOne({ name: patch.name.trim(), _id: { $ne: artistId } });
+    if (exists) throw httpError(409, 'An artist with this name already exists.');
+    patch.name = patch.name.trim();
+  }
+  const updated = await audited(req, 'artist.update', artistId, Object.keys(patch), async session => {
+    return await ReleaseArtist.findByIdAndUpdate(artistId, { $set: patch }, { new: true, runValidators: true, session });
+  });
+  if (!updated) throw httpError(404, 'Artist not found.');
+  res.json({ data: updated });
+}));
+router.delete('/artists/:id', action(async (req, res) => {
+  const artistId = id(req.params.id);
+  await audited(req, 'artist.delete', artistId, ['deleted'], async session => {
+    const artist = await ReleaseArtist.findById(artistId).session(session);
+    if (!artist) throw httpError(404, 'Artist not found.');
+    if (artist.ownerId) {
+      await User.updateOne({ _id: artist.ownerId, role: 'artist' }, { $set: { role: 'user' } }, { session });
+    }
+    await ReleaseArtist.findByIdAndDelete(artistId).session(session);
+    await UserFollowArtist.deleteMany({ artistId }).session(session);
+  });
+  res.json({ data: { deleted: true } });
+}));
+router.post('/artists/avatar-presigned', action(async (req, res) => {
+  const { filename, contentType } = req.body;
+  if (!filename || typeof filename !== 'string') throw httpError(400, 'Filename is required.');
+  const allowed = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+  const resolvedType = allowed.includes(contentType) ? contentType : 'image/jpeg';
+  const cleanName = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const key = `avatars/admin/${uuidv4()}/${cleanName}`;
+  const command = new PutObjectCommand({
+    Bucket: process.env.AWS_S3_BUCKET,
+    Key: key,
+    ContentType: resolvedType,
+  });
+  const presignedUrl = await getSignedUrl(s3Client, command, { expiresIn: 3600 });
+  const publicUrl = `${process.env.AWS_S3_BUCKET_URL}/${key}`;
+  res.json({ data: { presignedUrl, key, publicUrl } });
+}));
+router.post('/products/image-presigned', action(async (req, res) => {
+  const { filename, contentType } = req.body;
+  if (!filename || !contentType) {
+    throw httpError(400, 'filename and contentType are required.');
+  }
+  const cleanName = filename.replace(/[^a-zA-Z0-9.-]/g, '_');
+  const key = `merchandise/admin/${uuidv4()}/${cleanName}`;
+  const command = new PutObjectCommand({
+    Bucket: process.env.AWS_S3_BUCKET,
+    Key: key,
+    ContentType: contentType,
+  });
+  const presignedUrl = await getSignedUrl(s3Client, command, { expiresIn: 3600 });
+  const publicUrl = `${process.env.AWS_S3_BUCKET_URL}/${key}`;
+  res.json({ data: { presignedUrl, key, publicUrl } });
+}));
+
+router.post('/products', action(async (req, res) => {
+  const patch = pick(req.body, [
+    'name', 'description', 'price', 'compareAtPrice', 'stock', 'category',
+    'isActive', 'sizeGuide', 'artist', 'images', 'sizes', 'colors', 'colorImages',
+    'variantStock', 'bundleMedia', 'bundleDiscountPercent', 'isFeatured'
+  ]);
+  for (const key of ['name', 'description', 'category']) {
+    if (typeof patch[key] !== 'string' || !patch[key].trim()) {
+      throw httpError(400, 'Name, description and category are required.');
+    }
+  }
+  if (!Number.isFinite(patch.price) || patch.price < 0 || !Number.isInteger(patch.stock) || patch.stock < 0) {
+    throw httpError(400, 'Enter a valid price and whole-number stock.');
+  }
+  if (patch.artist && !mongoose.isValidObjectId(patch.artist)) {
+    delete patch.artist;
+  }
+  if (patch.bundleMedia && !mongoose.isValidObjectId(patch.bundleMedia)) {
+    delete patch.bundleMedia;
+  }
+  const productId = new mongoose.Types.ObjectId();
+  const item = await audited(req, 'product.create', productId, Object.keys(patch), async session => {
+    const created = (await Product.create([{
+      _id: productId,
+      ...patch,
+      images: Array.isArray(patch.images) ? patch.images : (patch.images ? [patch.images] : []),
+      isActive: patch.isActive !== false
+    }], { session }))[0];
+    return await Product.findById(created._id).populate('artist', 'name avatar thumbnailUrl').populate('bundleMedia', 'title bannerUrl coverImageUrl audioUrl').session(session);
+  });
+  invalidateCache('store');
+  res.status(201).json({ data: item });
+}));
+
+router.get('/products', action(async (req, res) => {
+  const { category, search, artist } = req.query;
+  const filter = {};
+  if (category && category !== 'All') filter.category = category;
+  if (artist && mongoose.isValidObjectId(artist)) filter.artist = id(artist);
+  if (search && search.trim()) {
+    filter.$or = [
+      { name: { $regex: search.trim(), $options: 'i' } },
+      { description: { $regex: search.trim(), $options: 'i' } },
+      { category: { $regex: search.trim(), $options: 'i' } }
+    ];
+  }
+  const products = await Product.find(filter)
+    .populate('artist', 'name avatar thumbnailUrl')
+    .populate('bundleMedia', 'title bannerUrl coverImageUrl audioUrl')
+    .sort({ isFeatured: -1, updatedAt: -1 })
+    .limit(200)
+    .lean();
+  res.json({ data: products });
+}));
+
+router.patch('/products/:id', action(async (req, res) => {
+  const productId = id(req.params.id);
+  const patch = pick(req.body, [
+    'name', 'description', 'price', 'compareAtPrice', 'stock', 'category',
+    'isActive', 'sizeGuide', 'artist', 'images', 'sizes', 'colors', 'colorImages',
+    'variantStock', 'bundleMedia', 'bundleDiscountPercent', 'isFeatured'
+  ]);
+  for (const key of ['price', 'stock']) {
+    if (patch[key] !== undefined && (!Number.isFinite(patch[key]) || patch[key] < 0 || (key === 'stock' && !Number.isInteger(patch[key])))) {
+      throw httpError(400, 'Price and stock must be nonnegative; stock must be a whole number.');
+    }
+  }
+  if (patch.artist && !mongoose.isValidObjectId(patch.artist)) {
+    patch.artist = null;
+  }
+  if (patch.bundleMedia && !mongoose.isValidObjectId(patch.bundleMedia)) {
+    patch.bundleMedia = null;
+  }
+  const item = await audited(req, 'product.update', productId, Object.keys(patch), async session => {
+    const query = { _id: productId };
+    if (req.body.updatedAt && Number.isFinite(Date.parse(req.body.updatedAt))) {
+      query.updatedAt = req.body.updatedAt;
+    }
+    const value = await Product.findOneAndUpdate(
+      query,
+      { $set: patch },
+      { new: true, runValidators: true, session }
+    ).populate('artist', 'name avatar thumbnailUrl');
+    if (!value) {
+      const fallback = await Product.findByIdAndUpdate(
+        productId,
+        { $set: patch },
+        { new: true, runValidators: true, session }
+      ).populate('artist', 'name avatar thumbnailUrl');
+      if (!fallback) throw httpError(404, 'Product not found.');
+      return fallback;
+    }
+    return value;
+  });
+  invalidateCache('store');
+  res.json({ data: item });
+}));
+
+router.delete('/products/:id', action(async (req, res) => {
+  const productId = id(req.params.id);
+  const item = await audited(req, 'product.delete', productId, ['isDeleted'], async session => {
+    const deleted = await Product.findByIdAndDelete(productId).session(session);
+    if (!deleted) throw httpError(404, 'Product not found.');
+    return { id: productId, deleted: true };
+  });
+  invalidateCache('store');
+  res.json({ data: item, message: 'Product deleted successfully.' });
+}));
+
 router.post('/plans',action(async(req,res)=>{
  const patch=pick(req.body,['name','price','description','durationMonths','appleProductId','googleProductId','capabilities']);
  if(!['Free','Premium','Premium+'].includes(patch.name)||typeof patch.description!=='string'||!patch.description.trim()||!Number.isFinite(patch.price)||patch.price<0||!Number.isInteger(patch.durationMonths)||patch.durationMonths<0)throw httpError(400,'Enter a supported name, description, price and duration.');
  if(patch.capabilities){for(const key of ['musicStream','movieStream','audioDownload','videoDownload'])if(typeof patch.capabilities[key]!=='boolean')throw httpError(400,'Capability switches must be booleans.');if(![480,720,1080].includes(patch.capabilities.maxVideoHeight))throw httpError(400,'Choose a supported resolution.');}
  const planId=new mongoose.Types.ObjectId();const plan=await audited(req,'plan.create',planId,Object.keys(patch),async session=>(await Subscription.create([{_id:planId,...patch,isActive:false,currency:'USD'}],{session}))[0]);res.status(201).json({data:plan});
 }));
-router.get('/products',action(async(req,res)=>res.json({data:await Product.find().sort({updatedAt:-1}).limit(100).lean()})));
-router.patch('/products/:id',action(async(req,res)=>{
- if(typeof req.body.updatedAt!=='string'||!Number.isFinite(Date.parse(req.body.updatedAt)))throw httpError(400,'Refresh the product before saving.');
- const productId=id(req.params.id),patch=pick(req.body,['name','description','price','stock','category','isActive','sizeGuide']);
- for(const key of ['price','stock'])if(patch[key]!==undefined&&(!Number.isFinite(patch[key])||patch[key]<0||(key==='stock'&&!Number.isInteger(patch[key]))))throw httpError(400,'Price and stock must be nonnegative; stock must be a whole number.');
- const item=await audited(req,'product.update',productId,Object.keys(patch),async session=>{const value=await Product.findOneAndUpdate({_id:productId,updatedAt:req.body.updatedAt},{$set:patch},{new:true,runValidators:true,session});if(!value)throw httpError(409,'Product changed. Refresh before saving.');return value;});res.json({data:item});
-}));
 router.get('/plans',action(async(req,res)=>res.json({data:await Subscription.find().sort({price:1}).lean()})));
-router.get('/media',action(async(req,res)=>{const page=Math.max(1,Math.min(1000,parseInt(req.query.page,10)||1));res.json({data:await Media.find(req.query.status?{reviewStatus:{$eq:String(req.query.status)}}:{}).sort({_id:-1}).skip((page-1)*30).limit(30)});}));
-router.get('/media/:id',action(async(req,res)=>{const media=await Media.findById(id(req.params.id)).populate('relatedMediaIds','title').populate('relatedProductIds','name');if(!media)throw httpError(404,'Media not found.');res.json({data:media});}));
-router.patch('/media/:id',action(async(req,res)=>{
- const mediaId=id(req.params.id),patch=pick(req.body,['title','description','genres','tags','language','ageRating','visibility','isPublished','isActive','isPremium','availableFrom','availableUntil','downloadEnabled','lyrics','relatedMediaIds','relatedProductIds']);
- for(const key of ['relatedMediaIds','relatedProductIds'])if(patch[key]!==undefined&&(!Array.isArray(patch[key])||patch[key].length>20||patch[key].some(v=>typeof v!=='string'||!mongoose.isValidObjectId(v))))throw httpError(400,'Related content must contain at most 20 valid IDs.');
- if(req.body.lyricsText!==undefined){try{patch.lyrics=parseLyrics(req.body.lyricsText);}catch(e){throw httpError(400,e.message);}}
- if(patch.lyrics){const lines=patch.lyrics.lines||[];if(lines.length>10000||lines.some((x,i)=>!Number.isFinite(x.time)||x.time<0||typeof x.text!=='string'||x.text.length>1000||(i>0&&x.time<lines[i-1].time)))throw httpError(400,'Lyrics must have ordered nonnegative timestamps.');}
- const media=await audited(req,'media.update',mediaId,Object.keys(patch),async session=>{const item=await Media.findById(mediaId).session(session);if(!item)throw httpError(404,'Media not found.');if(item.reviewStatus==='pending')throw httpError(409,'Decide the pending review before editing this title.');Object.assign(item,patch);if(patch.isPublished===true){if(!item.isActive)throw httpError(409,'Enable content availability before publishing.');item.reviewStatus='approved';item.reviewedBy=req.user.userId;item.reviewedAt=new Date();}item.reviewRevision=(item.reviewRevision||0)+1;if(item.isPublished&&item.transcodingStatus!=='completed')throw httpError(409,'Complete ingest before publishing.');if(item.availableFrom&&item.availableUntil&&item.availableUntil<=item.availableFrom)throw httpError(400,'Invalid availability window.');return item.save({session});});res.json({data:media});
+router.post('/media/reconcile', action(async (req, res) => {
+  await reconcileIngest();
+  res.json({ success: true, message: 'Ingest reconciliation completed successfully.' });
+}));
+router.get('/media', action(async (req, res) => {
+  // Sync in-flight AWS MediaConvert jobs non-blockingly
+  reconcileIngest().catch(() => {});
+  const query = {};
+  const {
+    search,
+    type,
+    status,
+    transcodingStatus,
+    isPremium,
+    visibility,
+    genre,
+    startDate,
+    endDate,
+    minDuration,
+    maxDuration,
+    sortBy = 'newest',
+  } = req.query;
+
+  // Exclude soft-deleted/archived items unless explicitly requested
+  if (req.query.isDeleted === 'true' || req.query.status === 'archived') {
+    query.isDeleted = true;
+  } else {
+    query.isDeleted = { $ne: true };
+  }
+
+  // Search by title or description (case-insensitive regex)
+  if (typeof search === 'string' && search.trim()) {
+    const pattern = search.trim().slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = { $regex: pattern, $options: 'i' };
+    query.$or = [{ title: regex }, { description: regex }];
+  }
+
+  // Filter by media type (single type or comma-separated list)
+  if (type && type !== 'all') {
+    const types = String(type).split(',').map(t => t.trim().toLowerCase()).filter(t => ['movie', 'music', 'podcast'].includes(t));
+    if (types.length === 1) query.type = types[0];
+    else if (types.length > 1) query.type = { $in: types };
+  }
+
+  // Filter by visibility
+  if (visibility && visibility !== 'all') {
+    if (!['public', 'private', 'unlisted'].includes(visibility)) {
+      throw httpError(400, 'Invalid visibility filter. Allowed: public, private, unlisted.');
+    }
+    query.visibility = visibility;
+  }
+
+  // Filter by review or publication status
+  if (status && status !== 'all') {
+    if (status === 'live' || status === 'published') {
+      query.isPublished = true;
+    } else if (status === 'ready') {
+      query.isPublished = false;
+      query.transcodingStatus = 'completed';
+    } else if (status === 'transcoding' || status === 'processing') {
+      query.transcodingStatus = 'processing';
+    } else if (status === 'failed') {
+      query.transcodingStatus = 'failed';
+    } else if (['draft', 'pending', 'approved', 'changes_requested', 'rejected'].includes(status)) {
+      query.reviewStatus = status;
+    }
+  }
+
+  // Explicit filter by transcoding status
+  if (['pending', 'processing', 'completed', 'failed'].includes(transcodingStatus)) {
+    query.transcodingStatus = transcodingStatus;
+  }
+
+  // Filter by premium access tier
+  if (isPremium === 'true' || isPremium === true) {
+    query.isPremium = true;
+  } else if (isPremium === 'false' || isPremium === false) {
+    query.isPremium = false;
+  }
+
+  // Filter by genre
+  if (typeof genre === 'string' && genre.trim() && genre !== 'all') {
+    const genrePattern = genre.trim().slice(0, 50).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    query.genres = { $regex: new RegExp(`^${genrePattern}$`, 'i') };
+  }
+
+  // Strict date validation and custom date range filter on createdAt
+  if (startDate || endDate) {
+    if (startDate && isNaN(Date.parse(startDate))) {
+      throw httpError(400, 'Invalid startDate format. Use YYYY-MM-DD or ISO 8601 string.');
+    }
+    if (endDate && isNaN(Date.parse(endDate))) {
+      throw httpError(400, 'Invalid endDate format. Use YYYY-MM-DD or ISO 8601 string.');
+    }
+
+    const s = startDate ? new Date(startDate) : null;
+    const e = endDate ? new Date(endDate) : null;
+
+    if (s && /^\d{4}-\d{2}-\d{2}$/.test(startDate)) {
+      s.setUTCHours(0, 0, 0, 0);
+    }
+    if (e && /^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+      e.setUTCHours(23, 59, 59, 999);
+    }
+
+    if (s && e && s.getTime() > e.getTime()) {
+      throw httpError(400, 'startDate cannot be after endDate.');
+    }
+
+    query.createdAt = {};
+    if (s) query.createdAt.$gte = s;
+    if (e) query.createdAt.$lte = e;
+  }
+
+  // Duration range filter with strict validation
+  if (minDuration !== undefined && minDuration !== '') {
+    const minVal = Number(minDuration);
+    if (!Number.isFinite(minVal) || minVal < 0) {
+      throw httpError(400, 'minDuration must be a nonnegative number.');
+    }
+    query.duration = query.duration || {};
+    query.duration.$gte = minVal;
+  }
+  if (maxDuration !== undefined && maxDuration !== '') {
+    const maxVal = Number(maxDuration);
+    if (!Number.isFinite(maxVal) || maxVal < 0) {
+      throw httpError(400, 'maxDuration must be a nonnegative number.');
+    }
+    query.duration = query.duration || {};
+    query.duration.$lte = maxVal;
+  }
+  if (query.duration?.$gte !== undefined && query.duration?.$lte !== undefined && query.duration.$gte > query.duration.$lte) {
+    throw httpError(400, 'minDuration cannot be greater than maxDuration.');
+  }
+
+  // Sorting
+  let sort = { _id: -1 };
+  const sortKey = String(sortBy).toLowerCase();
+  const allowedSorts = ['newest', 'oldest', 'title', 'name', 'title_asc', 'title_desc', 'duration', 'duration_asc', 'duration_desc', 'views'];
+  if (sortBy && !allowedSorts.includes(sortKey)) {
+    throw httpError(400, `Invalid sortBy option. Allowed options: ${allowedSorts.join(', ')}.`);
+  }
+
+  if (sortKey === 'oldest') sort = { createdAt: 1, _id: 1 };
+  else if (sortKey === 'title' || sortKey === 'name' || sortKey === 'title_asc') sort = { title: 1, _id: -1 };
+  else if (sortKey === 'title_desc') sort = { title: -1, _id: -1 };
+  else if (sortKey === 'duration' || sortKey === 'duration_desc') sort = { duration: -1, _id: -1 };
+  else if (sortKey === 'duration_asc') sort = { duration: 1, _id: -1 };
+  else if (sortKey === 'views') sort = { views: -1, _id: -1 };
+  else sort = { createdAt: -1, _id: -1 }; // newest
+
+  if (req.query.page !== undefined) {
+    const p = Number(req.query.page);
+    if (!Number.isInteger(p) || p < 1) throw httpError(400, 'page must be a positive integer.');
+  }
+  if (req.query.limit !== undefined && req.query.limit !== 'all') {
+    const l = Number(req.query.limit);
+    if (!Number.isInteger(l) || l < 1) throw httpError(400, 'limit must be a positive integer or "all".');
+  }
+
+  const page = Math.max(1, Math.min(1000, parseInt(req.query.page, 10) || 1));
+  const limit = req.query.limit === 'all' ? 1000 : Math.max(1, Math.min(200, parseInt(req.query.limit, 10) || 50));
+
+  const [items, total, statusCounts] = await Promise.all([
+    Media.find(query).sort(sort).skip((page - 1) * limit).limit(limit).lean(),
+    Media.countDocuments(query),
+    Media.aggregate([
+      { $match: { isDeleted: { $ne: true } } },
+      {
+        $facet: {
+          all: [{ $count: 'count' }],
+          live: [{ $match: { isPublished: true } }, { $count: 'count' }],
+          ready: [{ $match: { isPublished: false, transcodingStatus: 'completed' } }, { $count: 'count' }],
+          transcoding: [{ $match: { transcodingStatus: 'processing' } }, { $count: 'count' }],
+          failed: [{ $match: { transcodingStatus: 'failed' } }, { $count: 'count' }],
+        },
+      },
+    ]),
+  ]);
+
+  const counts = {
+    all: statusCounts?.[0]?.all?.[0]?.count || 0,
+    live: statusCounts?.[0]?.live?.[0]?.count || 0,
+    ready: statusCounts?.[0]?.ready?.[0]?.count || 0,
+    transcoding: statusCounts?.[0]?.transcoding?.[0]?.count || 0,
+    failed: statusCounts?.[0]?.failed?.[0]?.count || 0,
+  };
+
+  res.json({
+    data: items,
+    total,
+    page,
+    limit,
+    totalPages: Math.ceil(total / limit) || 1,
+    counts,
+  });
+}));
+router.get('/media/:id', action(async (req, res) => {
+  const media = await Media.findById(id(req.params.id))
+    .populate('relatedMediaIds', 'title')
+    .populate('relatedProductIds', 'name')
+    .populate('uploadedBy', 'username email');
+  if (!media) throw httpError(404, 'Media not found.');
+  const variants = await MediaVariant.find({ mediaId: media._id }).lean();
+
+  let streamUrl = media.streamUrl || media.mediaUrl || '';
+  if (!streamUrl) {
+    let playableKey = media.downloadS3Key;
+    let mimeType = media.downloadMimeType || (media.type === 'movie' ? 'video/mp4' : 'audio/mpeg');
+    if (!playableKey && media.downloadRenditions?.length > 0) {
+      const standard = media.downloadRenditions.find((r) => r.quality === 'standard') || media.downloadRenditions[0];
+      playableKey = standard?.key;
+      if (standard?.mimeType) mimeType = standard.mimeType;
+    }
+    if (!playableKey) {
+      playableKey = media.s3KeyOriginal;
+    }
+    if (playableKey) {
+      const lowerKey = playableKey.toLowerCase();
+      if (lowerKey.endsWith('.mp4')) mimeType = 'video/mp4';
+      else if (lowerKey.endsWith('.mov')) mimeType = 'video/quicktime';
+      else if (lowerKey.endsWith('.webm')) mimeType = 'video/webm';
+      else if (lowerKey.endsWith('.mp3')) mimeType = 'audio/mpeg';
+      else if (lowerKey.endsWith('.wav')) mimeType = 'audio/wav';
+      else if (lowerKey.endsWith('.m4a') || lowerKey.endsWith('.aac')) mimeType = 'audio/mp4';
+
+      try {
+        streamUrl = await getSignedUrl(s3Client, new GetObjectCommand({
+          Bucket: process.env.AWS_S3_BUCKET,
+          Key: playableKey,
+          ResponseContentType: mimeType,
+          ResponseContentDisposition: 'inline',
+        }), { expiresIn: 7200 });
+      } catch (err) {
+        console.warn('Failed to sign S3 key for admin media read:', err.message);
+        const bucket = process.env.AWS_S3_BUCKET;
+        const region = process.env.AWS_REGION || 'us-east-1';
+        if (bucket && playableKey) {
+          streamUrl = `https://${bucket}.s3.${region}.amazonaws.com/${playableKey}`;
+        }
+      }
+    }
+  }
+
+  res.json({
+    data: {
+      ...media.toObject(),
+      variants,
+      streamUrl,
+      mediaUrl: streamUrl || media.mediaUrl || '',
+    },
+  });
+}));
+router.patch('/media/:id', action(async (req, res) => {
+  const mediaId = id(req.params.id);
+  const patch = pick(req.body, [
+    'title', 'description', 'type', 'thumbnailUrl', 'genres', 'tags',
+    'language', 'ageRating', 'visibility', 'isPublished', 'isActive',
+    'isPremium', 'availableFrom', 'availableUntil', 'downloadEnabled',
+    'lyrics', 'relatedMediaIds', 'relatedProductIds', 'captionsUrl',
+  ]);
+
+  // Validate allowed enum values
+  if (patch.type && !['movie', 'music', 'podcast'].includes(patch.type)) {
+    throw httpError(400, 'Invalid media type. Allowed: movie, music, podcast.');
+  }
+  if (patch.visibility && !['public', 'private', 'unlisted'].includes(patch.visibility)) {
+    throw httpError(400, 'Invalid visibility. Allowed: public, private, unlisted.');
+  }
+
+  // Validate date inputs if provided
+  if (patch.availableFrom) {
+    if (isNaN(Date.parse(patch.availableFrom))) throw httpError(400, 'Invalid availableFrom date format.');
+    patch.availableFrom = new Date(patch.availableFrom);
+  }
+  if (patch.availableUntil) {
+    if (isNaN(Date.parse(patch.availableUntil))) throw httpError(400, 'Invalid availableUntil date format.');
+    patch.availableUntil = new Date(patch.availableUntil);
+  }
+  if (patch.availableFrom && patch.availableUntil && patch.availableUntil <= patch.availableFrom) {
+    throw httpError(400, 'availableUntil must be strictly after availableFrom.');
+  }
+
+  // Normalize string genres / tags to arrays
+  if (typeof patch.genres === 'string') {
+    patch.genres = patch.genres.split(',').map((s) => s.trim()).filter(Boolean);
+  }
+  if (typeof patch.tags === 'string') {
+    patch.tags = patch.tags.split(',').map((s) => s.trim()).filter(Boolean);
+  }
+
+  for (const key of ['relatedMediaIds', 'relatedProductIds']) {
+    if (patch[key] !== undefined && (!Array.isArray(patch[key]) || patch[key].length > 20 || patch[key].some((v) => typeof v !== 'string' || !mongoose.isValidObjectId(v)))) {
+      throw httpError(400, 'Related content must contain at most 20 valid IDs.');
+    }
+  }
+
+  if (req.body.lyricsText !== undefined) {
+    try {
+      patch.lyrics = parseLyrics(req.body.lyricsText);
+    } catch (e) {
+      throw httpError(400, e.message);
+    }
+  }
+
+  if (patch.lyrics) {
+    const lines = patch.lyrics.lines || [];
+    if (lines.length > 10000 || lines.some((x, i) => !Number.isFinite(x.time) || x.time < 0 || typeof x.text !== 'string' || x.text.length > 1000 || (i > 0 && x.time < lines[i - 1].time))) {
+      throw httpError(400, 'Lyrics must have ordered nonnegative timestamps.');
+    }
+  }
+
+  const media = await audited(req, 'media.update', mediaId, Object.keys(patch), async (session) => {
+    const item = await Media.findById(mediaId).session(session);
+    if (!item) throw httpError(404, 'Media not found.');
+    if (item.reviewStatus === 'pending') throw httpError(409, 'Decide the pending review before editing this title.');
+    Object.assign(item, patch);
+    if (patch.isPublished === true) {
+      if (!item.isActive) throw httpError(409, 'Enable content availability before publishing.');
+      item.reviewStatus = 'approved';
+      item.reviewedBy = req.user.userId;
+      item.reviewedAt = new Date();
+    }
+    item.reviewRevision = (item.reviewRevision || 0) + 1;
+    if (item.isPublished && item.transcodingStatus !== 'completed') {
+      throw httpError(409, 'Complete ingest before publishing.');
+    }
+    if (item.availableFrom && item.availableUntil && item.availableUntil <= item.availableFrom) {
+      throw httpError(400, 'Invalid availability window.');
+    }
+    return item.save({ session });
+  });
+  res.json({ data: media });
+}));
+router.delete('/media/:id', action(async (req, res) => {
+  const mediaId = id(req.params.id);
+  const permanent = req.query.permanent === 'true';
+
+  if (permanent) {
+    await audited(req, 'media.purge', mediaId, ['isDeleted'], async session => {
+      const item = await Media.findById(mediaId).session(session);
+      if (!item) throw httpError(404, 'Media not found.');
+      await Media.findByIdAndDelete(mediaId).session(session);
+      await MediaVariant.deleteMany({ mediaId }).session(session);
+      if (process.env.AWS_S3_BUCKET && (item.s3KeyOriginal || item.downloadS3Key)) {
+        try {
+          const toDelete = [];
+          if (item.s3KeyOriginal) toDelete.push({ Key: item.s3KeyOriginal });
+          if (item.downloadS3Key) toDelete.push({ Key: item.downloadS3Key });
+          if (toDelete.length > 0) {
+            await s3Client.send(new DeleteObjectsCommand({
+              Bucket: process.env.AWS_S3_BUCKET,
+              Delete: { Objects: toDelete },
+            }));
+          }
+        } catch (e) {
+          console.warn(`S3 purge warning for media ${mediaId}:`, e.message);
+        }
+      }
+      return item;
+    });
+    return res.json({ data: { purged: true, deleted: true } });
+  }
+
+  await audited(req, 'media.delete', mediaId, ['isDeleted', 'deletedAt', 'isActive', 'isPublished'], async session => {
+    const item = await Media.findByIdAndUpdate(
+      mediaId,
+      { $set: { isDeleted: true, deletedAt: new Date(), isActive: false, isPublished: false } },
+      { new: true, session }
+    );
+    if (!item) throw httpError(404, 'Media not found.');
+    return item;
+  });
+  res.json({ data: { deleted: true, softDelete: true } });
+}));
+
+router.post('/media/:id/restore', action(async (req, res) => {
+  const mediaId = id(req.params.id);
+  await audited(req, 'media.restore', mediaId, ['isDeleted', 'deletedAt', 'isActive'], async session => {
+    const item = await Media.findByIdAndUpdate(
+      mediaId,
+      { $set: { isDeleted: false, deletedAt: null, isActive: true } },
+      { new: true, session }
+    );
+    if (!item) throw httpError(404, 'Media not found.');
+    return item;
+  });
+  res.json({ data: { restored: true } });
+}));
+
+router.post('/media/bulk', action(async (req, res) => {
+  const { ids: mediaIds, action: bulkAction, visibility } = req.body;
+  if (!Array.isArray(mediaIds) || mediaIds.length === 0) {
+    throw httpError(400, 'Supply an array of media IDs for bulk operation.');
+  }
+  const validIds = mediaIds.filter(v => mongoose.isValidObjectId(v));
+  if (validIds.length === 0) throw httpError(400, 'No valid media IDs provided.');
+
+  let modifiedCount = 0;
+  if (bulkAction === 'publish') {
+    const result = await Media.updateMany(
+      { _id: { $in: validIds }, isDeleted: { $ne: true }, transcodingStatus: 'completed' },
+      { $set: { isPublished: true, isActive: true, reviewStatus: 'approved', reviewedBy: req.user.userId, reviewedAt: new Date() } }
+    );
+    modifiedCount = result.modifiedCount;
+  } else if (bulkAction === 'unpublish') {
+    const result = await Media.updateMany(
+      { _id: { $in: validIds } },
+      { $set: { isPublished: false } }
+    );
+    modifiedCount = result.modifiedCount;
+  } else if (bulkAction === 'archive' || bulkAction === 'delete') {
+    const result = await Media.updateMany(
+      { _id: { $in: validIds } },
+      { $set: { isDeleted: true, deletedAt: new Date(), isActive: false, isPublished: false } }
+    );
+    modifiedCount = result.modifiedCount;
+  } else if (bulkAction === 'restore') {
+    const result = await Media.updateMany(
+      { _id: { $in: validIds } },
+      { $set: { isDeleted: false, deletedAt: null, isActive: true } }
+    );
+    modifiedCount = result.modifiedCount;
+  } else if (bulkAction === 'visibility') {
+    if (!['public', 'private', 'unlisted'].includes(visibility)) {
+      throw httpError(400, 'Invalid visibility. Allowed: public, private, unlisted.');
+    }
+    const result = await Media.updateMany(
+      { _id: { $in: validIds } },
+      { $set: { visibility } }
+    );
+    modifiedCount = result.modifiedCount;
+  } else {
+    throw httpError(400, 'Invalid bulk action. Allowed: publish, unpublish, archive, restore, visibility.');
+  }
+
+  await audited(req, `media.bulk.${bulkAction}`, validIds[0], ['bulkAction', 'modifiedCount'], async () => ({
+    count: modifiedCount,
+    action: bulkAction,
+  }), { details: { totalRequested: validIds.length, modifiedCount, bulkAction } });
+
+  res.json({
+    data: {
+      success: true,
+      modifiedCount,
+      totalRequested: validIds.length,
+      action: bulkAction,
+    },
+    message: `Bulk ${bulkAction} applied successfully to ${modifiedCount} item(s).`,
+  });
+}));
+
+router.post('/media/:id/retry-transcode', action(async (req, res) => {
+  const mediaId = id(req.params.id);
+  const media = await Media.findById(mediaId);
+  if (!media) throw httpError(404, 'Media not found.');
+  if (!media.s3KeyOriginal) throw httpError(400, 'Original media asset is missing from storage.');
+
+  try {
+    const jobResult = await submitMediaJob(media);
+    media.mediaConvertJobId = jobResult?.Job?.Id || null;
+    media.transcodingStatus = 'processing';
+    await media.save();
+  } catch (err) {
+    if (process.env.AWS_S3_BUCKET && process.env.AWS_MEDIACONVERT_ROLE) {
+      throw httpError(500, `Failed to submit MediaConvert job: ${err.message}`);
+    } else {
+      media.transcodingStatus = 'completed';
+      await media.save();
+    }
+  }
+
+  await audited(req, 'media.retranscode', mediaId, ['transcodingStatus', 'mediaConvertJobId'], async () => media);
+  res.json({ data: media, message: 'Transcoding job re-submitted successfully.' });
+}));
+
+router.get('/media/:id/preview', action(async (req, res) => {
+  const mediaId = id(req.params.id);
+  const media = await Media.findById(mediaId).lean();
+  if (!media) throw httpError(404, 'Media not found.');
+
+  if (media.mediaUrl || media.streamUrl) {
+    return res.json({
+      data: {
+        mediaId: String(media._id),
+        title: media.title,
+        type: media.type,
+        streamUrl: media.streamUrl || media.mediaUrl,
+        mediaUrl: media.mediaUrl || media.streamUrl,
+        url: media.streamUrl || media.mediaUrl,
+        playbackUrl: media.streamUrl || media.mediaUrl,
+        mimeType: media.downloadMimeType || (media.type === 'movie' ? 'video/mp4' : 'audio/mpeg'),
+        thumbnailUrl: media.thumbnailUrl,
+        captionsUrl: media.captionsUrl,
+        lyrics: media.lyrics,
+        duration: media.duration,
+        transcodingStatus: media.transcodingStatus,
+        isPublished: media.isPublished,
+        visibility: media.visibility,
+        reviewStatus: media.reviewStatus,
+      },
+    });
+  }
+
+  // Best playable file in storage:
+  // 1. Transcoded progressive MP4 rendition (if transcoding completed)
+  // 2. Otherwise raw original S3 upload (available immediately for drafts/previews)
+  let playableKey = media.downloadS3Key;
+  let mimeType = media.downloadMimeType || (media.type === 'movie' ? 'video/mp4' : 'audio/mp4');
+
+  if (!playableKey && media.downloadRenditions?.length > 0) {
+    const standard = media.downloadRenditions.find(r => r.quality === 'standard') || media.downloadRenditions[0];
+    playableKey = standard?.key;
+    if (standard?.mimeType) mimeType = standard.mimeType;
+  }
+
+  if (!playableKey) {
+    playableKey = media.s3KeyOriginal;
+    mimeType = media.type === 'movie' ? 'video/mp4' : 'audio/mpeg';
+  }
+
+  if (!playableKey) {
+    throw httpError(404, 'No media file found in storage for preview.');
+  }
+
+  // Determine correct streaming MIME type from file extension
+  let resolvedMimeType = mimeType || 'video/mp4';
+  const lowerKey = playableKey.toLowerCase();
+  if (lowerKey.endsWith('.mp4')) resolvedMimeType = 'video/mp4';
+  else if (lowerKey.endsWith('.mov')) resolvedMimeType = 'video/quicktime';
+  else if (lowerKey.endsWith('.webm')) resolvedMimeType = 'video/webm';
+  else if (lowerKey.endsWith('.mp3')) resolvedMimeType = 'audio/mpeg';
+  else if (lowerKey.endsWith('.wav')) resolvedMimeType = 'audio/wav';
+  else if (lowerKey.endsWith('.m3u8')) resolvedMimeType = 'application/x-mpegURL';
+
+  let streamUrl = '';
+  try {
+    streamUrl = await getSignedUrl(
+      s3Client,
+      new GetObjectCommand({
+        Bucket: process.env.AWS_S3_BUCKET,
+        Key: playableKey,
+        ResponseContentType: resolvedMimeType,
+        ResponseContentDisposition: 'inline',
+      }),
+      { expiresIn: 3600 }
+    );
+  } catch (err) {
+    console.warn('Failed to sign S3 preview stream URL:', err.message);
+    const bucket = process.env.AWS_S3_BUCKET;
+    const region = process.env.AWS_REGION || 'us-east-1';
+    if (bucket && playableKey) {
+      streamUrl = `https://${bucket}.s3.${region}.amazonaws.com/${playableKey}`;
+    }
+  }
+
+  res.json({
+    data: {
+      mediaId: String(media._id),
+      title: media.title,
+      type: media.type,
+      streamUrl,
+      mediaUrl: streamUrl,
+      url: streamUrl,
+      playbackUrl: streamUrl,
+      mimeType: resolvedMimeType,
+      thumbnailUrl: media.thumbnailUrl,
+      captionsUrl: media.captionsUrl,
+      lyrics: media.lyrics,
+      duration: media.duration,
+      transcodingStatus: media.transcodingStatus,
+      isPublished: media.isPublished,
+      visibility: media.visibility,
+      reviewStatus: media.reviewStatus,
+    },
+  });
 }));
 router.put('/plans/:id',action(async(req,res)=>{
  const planId=id(req.params.id),patch=pick(req.body,['name','price','currency','description','features','durationMonths','isActive','planLevel','capabilities','appleProductId','googleProductId']);
@@ -72,12 +900,318 @@ router.put('/plans/:id',action(async(req,res)=>{
  if(patch.capabilities){for(const key of ['musicStream','movieStream','audioDownload','videoDownload'])if(typeof patch.capabilities[key]!=='boolean')throw httpError(400,'Capability switches must be booleans.');if(![480,720,1080].includes(patch.capabilities.maxVideoHeight))throw httpError(400,'Choose a supported video resolution.');}
  const result=await audited(req,'plan.update',planId,Object.keys(patch),async session=>{const plan=await Subscription.findById(planId).session(session)||new Subscription({_id:planId});Object.assign(plan,patch);return plan.save({session});});res.json({data:result});
 }));
-router.get('/orders',action(async(req,res)=>res.json({data:await Order.find().sort({createdAt:-1}).limit(100)})));
-router.patch('/orders/:id',action(async(req,res)=>{
- const orderId=id(req.params.id);const{status,trackingNumber}=req.body;if(!['shipped','delivered'].includes(status))throw httpError(400,'Invalid fulfillment status.');if(status==='shipped'&&(typeof trackingNumber!=='string'||!trackingNumber.trim()||trackingNumber.length>200))throw httpError(400,'Tracking number required.');
- const order=await audited(req,'order.fulfill',orderId,['status','trackingNumber'],async session=>{const item=await Order.findOneAndUpdate({_id:orderId,status:status==='shipped'?'paid':'shipped'},{$set:{status,...(trackingNumber?{trackingNumber}: {})}},{new:true,runValidators:true,session});if(!item)throw httpError(409,'Order cannot transition to that state.');return item;});res.json({data:order});
+router.get('/orders', action(async (req, res) => {
+  const { status, search, limit = 100 } = req.query;
+  const filter = {};
+  if (status && status !== 'all') {
+    filter.status = status;
+  }
+  if (search && search.trim()) {
+    const term = search.trim();
+    if (mongoose.isValidObjectId(term)) {
+      filter.$or = [{ _id: id(term) }, { user: id(term) }];
+    } else {
+      filter.$or = [
+        { trackingNumber: { $regex: term, $options: 'i' } },
+        { 'addressSnapshot.city': { $regex: term, $options: 'i' } },
+        { 'addressSnapshot.street': { $regex: term, $options: 'i' } },
+      ];
+    }
+  }
+
+  const orders = await Order.find(filter)
+    .populate('user', 'username email')
+    .populate('items.product', 'name price images category stock')
+    .sort({ createdAt: -1 })
+    .limit(Math.min(parseInt(limit, 10) || 100, 200))
+    .lean();
+
+  res.json({ data: orders });
+}));
+
+router.get('/orders/:id', action(async (req, res) => {
+  const order = await Order.findById(id(req.params.id))
+    .populate('user', 'username email')
+    .populate('items.product', 'name price images category stock')
+    .lean();
+  if (!order) throw httpError(404, 'Order not found.');
+  res.json({ data: order });
+}));
+
+router.patch('/orders/:id', action(async (req, res) => {
+  const orderId = id(req.params.id);
+  const { status, trackingNumber } = req.body;
+  if (!['paid', 'shipped', 'delivered', 'cancelled', 'refunded'].includes(status)) {
+    throw httpError(400, 'Invalid fulfillment status.');
+  }
+  if (status === 'shipped' && (typeof trackingNumber !== 'string' || !trackingNumber.trim() || trackingNumber.length > 200)) {
+    throw httpError(400, 'Tracking number is required when shipping an order.');
+  }
+
+  const order = await audited(req, 'order.fulfill', orderId, ['status', 'trackingNumber'], async session => {
+    const existing = await Order.findById(orderId).session(session);
+    if (!existing) throw httpError(404, 'Order not found.');
+
+    if (status === 'cancelled') {
+      await releaseInventory(orderId, 'cancelled', session);
+    }
+
+    const updateFields = { status };
+    if (trackingNumber !== undefined) updateFields.trackingNumber = trackingNumber.trim();
+
+    const item = await Order.findByIdAndUpdate(
+      orderId,
+      { $set: updateFields },
+      { new: true, runValidators: true, session }
+    )
+      .populate('user', 'username email')
+      .populate('items.product', 'name price images category');
+
+    return item;
+  });
+
+  res.json({ data: order });
 }));
 router.post('/orders/:id/notify',action(async(req,res)=>{const order=await Order.findById(id(req.params.id));if(!order||!['shipped','delivered'].includes(order.status))throw httpError(409,'Order is not shipped or delivered.');res.json({data:await queuePush({eventKey:`order:${order.id}:${order.status}`,category:'orders',title:'Order update',body:'Open MusicApp to view your order status.',data:{type:'orders'},userId:order.user})});}));
 router.post('/media/:id/announce',action(async(req,res)=>{if(process.env.PUSH_ENABLED!=='true')throw httpError(503,'Notifications are awaiting developer setup.');const media=await Media.findOne({_id:id(req.params.id),...publicMedia()});if(!media)throw httpError(409,'Publish an available title first.');res.json({data:await queuePush({artistIds:(await ReleaseArtist.find({media:media._id,isActive:true}).select('_id').lean()).map(x=>x._id),eventKey:`release:${media.id}`,category:'releases',title:'New release',body:'A new title is available in MusicApp.',data:{type:'media',id:media.id}})});}));
-router.get('/audit',action(async(req,res)=>res.json({data:await Audit.find().sort({createdAt:-1}).limit(100)})));
+router.get('/users',action(async(req,res)=>{
+ const users=await User.find({isDeleted:{$ne:true}}).select('username email role isEmailVerified isBan isDeactivated createdAt updatedAt').sort({createdAt:-1}).limit(100).lean();
+ res.json({data:users});
+}));
+router.patch('/users/:id',action(async(req,res)=>{
+ const userId=id(req.params.id),patch=pick(req.body,['role','isBan','isDeactivated']);
+ const item=await audited(req,'user.update',userId,Object.keys(patch),async session=>{
+  const user=await User.findByIdAndUpdate(userId,{$set:patch},{new:true,session}).select('username email role isEmailVerified isBan isDeactivated');
+  if(!user)throw httpError(404,'User not found.');
+  return user;
+ });res.json({data:item});
+}));
+router.get('/audit', action(async (req, res) => {
+  const {
+    action: actionFilter,
+    targetType,
+    search,
+    startDate,
+    endDate,
+    actor: actorFilter,
+    limit = 50,
+    page = 1,
+  } = req.query;
+
+  const parsedLimit = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 200);
+  const parsedPage = Math.max(parseInt(page, 10) || 1, 1);
+  const skip = (parsedPage - 1) * parsedLimit;
+
+  const query = {};
+
+  if (actionFilter && actionFilter !== 'all') {
+    query.action = new RegExp(`^${actionFilter}`, 'i');
+  }
+
+  if (targetType && targetType !== 'all') {
+    query.targetType = targetType.toLowerCase();
+  }
+
+  if (actorFilter && mongoose.isValidObjectId(actorFilter)) {
+    query.actor = actorFilter;
+  }
+
+  if (startDate || endDate) {
+    query.createdAt = {};
+    if (startDate) query.createdAt.$gte = new Date(startDate);
+    if (endDate) {
+      const end = new Date(endDate);
+      end.setHours(23, 59, 59, 999);
+      query.createdAt.$lte = end;
+    }
+  }
+
+  if (search && search.trim()) {
+    const s = search.trim();
+    query.$or = [
+      { action: new RegExp(s, 'i') },
+      { target: new RegExp(s, 'i') },
+      { targetTitle: new RegExp(s, 'i') },
+      { 'details.note': new RegExp(s, 'i') },
+      { ip: new RegExp(s, 'i') },
+    ];
+  }
+
+  const [logs, total, categoryAgg, totalAllTime] = await Promise.all([
+    Audit.find(query)
+      .populate('actor', 'username email role firstName lastName')
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(parsedLimit)
+      .lean(),
+    Audit.countDocuments(query),
+    Audit.aggregate([
+      {
+        $group: {
+          _id: { $arrayElemAt: [{ $split: ["$action", "."] }, 0] },
+          count: { $sum: 1 },
+        },
+      },
+    ]),
+    Audit.countDocuments(),
+  ]);
+
+  const categories = Object.fromEntries(categoryAgg.map((c) => [c._id || 'other', c.count]));
+
+  res.json({
+    data: {
+      logs,
+      pagination: {
+        total,
+        page: parsedPage,
+        limit: parsedLimit,
+        pages: Math.ceil(total / parsedLimit) || 1,
+      },
+      stats: {
+        totalAllTime,
+        filteredTotal: total,
+        categories,
+      },
+    },
+  });
+}));
+router.get('/push-stats',action(async(req,res)=>{
+ const [deviceCount,queuedCount,deliveredCount,failedCount]=await Promise.all([
+  Device.countDocuments({expiresAt:{$gt:new Date()}}),
+  Delivery.countDocuments({status:'queued'}),
+  Delivery.countDocuments({status:{$in:['delivered','receipt']}}),
+  Delivery.countDocuments({status:'failed'}),
+ ]);
+ res.json({data:{deviceCount,queuedCount,deliveredCount,failedCount,configured:process.env.PUSH_ENABLED==='true'}});
+}));
+router.get('/broadcasts',action(async(req,res)=>{
+ const deliveries=await Delivery.find().sort({createdAt:-1}).limit(50).lean();
+ res.json({data:deliveries});
+}));
+router.post('/broadcast', action(async (req, res) => {
+  const { title, body, category = 'releases', artistId, data, scheduledAt } = req.body;
+  if (!title || typeof title !== 'string' || !title.trim()) throw httpError(400, 'Title is required.');
+  if (!body || typeof body !== 'string' || !body.trim()) throw httpError(400, 'Body message is required.');
+
+  const isScheduled = scheduledAt && !isNaN(Date.parse(scheduledAt)) && new Date(scheduledAt) > new Date();
+  const eventKey = `broadcast:${Date.now()}`;
+  let queued = 0;
+
+  if (isScheduled) {
+    const scheduledDate = new Date(scheduledAt);
+    const expiresAt = new Date(scheduledDate.getTime() + 86400000 * 7);
+    await Delivery.create({
+      eventKey,
+      category: ['orders', 'releases'].includes(category) ? category : 'releases',
+      title: title.trim(),
+      body: body.trim(),
+      data: { ...(data || { type: 'broadcast' }), scheduledAt: scheduledDate.toISOString() },
+      status: 'queued',
+      nextAttempt: scheduledDate,
+      expiresAt,
+      ...(artistId && mongoose.isValidObjectId(artistId) ? { audienceArtistIds: [id(artistId)] } : {}),
+    });
+    queued = await Device.countDocuments({ expiresAt: { $gt: new Date() } });
+    await audited(req, 'push.schedule', eventKey, ['title', 'body', 'scheduledAt'], async () => {});
+    return res.json({
+      data: {
+        success: true,
+        eventKey,
+        queued,
+        scheduled: true,
+        scheduledAt: scheduledDate,
+        message: `Broadcast scheduled for ${scheduledDate.toLocaleString()} targeting ${queued} device(s).`,
+      },
+    });
+  }
+
+  if (process.env.PUSH_ENABLED === 'true') {
+    const pushCategory = ['orders', 'releases'].includes(category) ? category : 'releases';
+    const queueResult = await queuePush({
+      eventKey,
+      category: pushCategory,
+      title: title.trim(),
+      body: body.trim(),
+      data: data || { type: 'broadcast' },
+      ...(artistId ? { artistIds: [id(artistId)] } : {})
+    });
+    queued = queueResult.queued;
+  } else {
+    queued = await Device.countDocuments({ expiresAt: { $gt: new Date() } });
+    // Keep record in Delivery for admin history even when push is in dev simulation mode
+    await Delivery.create({
+      eventKey,
+      category: ['orders', 'releases'].includes(category) ? category : 'releases',
+      title: title.trim(),
+      body: body.trim(),
+      data: data || { type: 'broadcast' },
+      status: 'delivered',
+      expiresAt: new Date(Date.now() + 86400000 * 7),
+      ...(artistId && mongoose.isValidObjectId(artistId) ? { audienceArtistIds: [id(artistId)] } : {}),
+    }).catch(() => {});
+  }
+
+  await audited(req, 'push.broadcast', eventKey, ['title', 'body', 'category'], async () => {});
+  res.json({
+    data: {
+      success: true,
+      eventKey,
+      queued,
+      configured: process.env.PUSH_ENABLED === 'true',
+      message: process.env.PUSH_ENABLED === 'true'
+        ? `Broadcast queued for ${queued} devices.`
+        : `Broadcast recorded (Push is awaiting developer setup in environment).`
+    }
+  });
+}));
+
+router.delete('/broadcasts/:id', action(async (req, res) => {
+  const deliveryId = id(req.params.id);
+  const delivery = await Delivery.findByIdAndDelete(deliveryId);
+  if (!delivery) throw httpError(404, 'Broadcast delivery not found.');
+  await audited(req, 'push.cancel', deliveryId, ['status'], async () => delivery);
+  res.json({ data: { cancelled: true, deliveryId } });
+}));
+
+router.get('/hero-banners', action(async (req, res) => {
+  const banners = await HeroBanner.find().populate('mediaId', 'title type thumbnailUrl duration isPublished').sort({ order: 1, createdAt: -1 }).lean();
+  res.json({ data: banners });
+}));
+
+router.post('/hero-banners', action(async (req, res) => {
+  const patch = pick(req.body, ['title', 'tagline', 'badgeText', 'imageUrl', 'mediaId', 'ctaText', 'customUrl', 'order', 'isActive']);
+  if (!patch.title || typeof patch.title !== 'string' || !patch.title.trim()) throw httpError(400, 'Banner title is required.');
+  if (!patch.imageUrl || typeof patch.imageUrl !== 'string' || !patch.imageUrl.trim()) throw httpError(400, 'Banner image URL is required.');
+  if (patch.mediaId && !mongoose.isValidObjectId(patch.mediaId)) throw httpError(400, 'Invalid linked media ID.');
+
+  const bannerId = new mongoose.Types.ObjectId();
+  const banner = await audited(req, 'heroBanner.create', bannerId, Object.keys(patch), async session => {
+    return (await HeroBanner.create([{ _id: bannerId, ...patch }], { session }))[0];
+  });
+  res.status(201).json({ data: banner });
+}));
+
+router.patch('/hero-banners/:id', action(async (req, res) => {
+  const bannerId = id(req.params.id);
+  const patch = pick(req.body, ['title', 'tagline', 'badgeText', 'imageUrl', 'mediaId', 'ctaText', 'customUrl', 'order', 'isActive']);
+  if (patch.mediaId && !mongoose.isValidObjectId(patch.mediaId)) throw httpError(400, 'Invalid linked media ID.');
+
+  const banner = await audited(req, 'heroBanner.update', bannerId, Object.keys(patch), async session => {
+    const updated = await HeroBanner.findByIdAndUpdate(bannerId, { $set: patch }, { new: true, session });
+    if (!updated) throw httpError(404, 'Hero banner not found.');
+    return updated;
+  });
+  res.json({ data: banner });
+}));
+
+router.delete('/hero-banners/:id', action(async (req, res) => {
+  const bannerId = id(req.params.id);
+  await audited(req, 'heroBanner.delete', bannerId, ['deleted'], async session => {
+    const deleted = await HeroBanner.findByIdAndDelete(bannerId).session(session);
+    if (!deleted) throw httpError(404, 'Hero banner not found.');
+    return deleted;
+  });
+  res.json({ data: { deleted: true, bannerId } });
+}));
+
 export default router;

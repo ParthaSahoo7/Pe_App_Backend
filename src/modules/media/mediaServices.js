@@ -105,7 +105,7 @@ const getPresignedUrls = async (userId, uploadId, key, partNumbers) => {
   return urls;
 };
 
-const completeUpload = async (userId, { uploadId, key, title, description, type, genres, tags,  parts }) => {
+const completeUpload = async (userId, { uploadId, key, title, description, type, genres, tags, parts, thumbnailKey, thumbnailUrl, visibility, isPremium }) => {
   const log = createRequestLogger({ userId });
   log.info(`Completing multipart upload for key: ${key}`);
 
@@ -138,6 +138,16 @@ const completeUpload = async (userId, { uploadId, key, title, description, type,
   if(!['admin','artist'].includes(user.role))throw new Error('Approved uploader required');
   const uploaderType=user.role;
 
+  let finalThumbnailUrl = thumbnailUrl || '';
+  if (!finalThumbnailUrl && thumbnailKey) {
+    finalThumbnailUrl = encodeURI(`${process.env.AWS_S3_BUCKET_URL}/${thumbnailKey}`);
+  }
+
+  const validVisibilities = ['public', 'private', 'unlisted'];
+  const selectedVisibility = validVisibilities.includes(visibility) ? visibility : 'public';
+  const isPrem = Boolean(isPremium === true || isPremium === 'true');
+  const isApproved = uploaderType === 'admin' || selectedVisibility === 'public' || selectedVisibility === 'unlisted';
+
   const media = new Media({
     uploadedBy: userId,
     uploaderType,
@@ -148,7 +158,12 @@ const completeUpload = async (userId, { uploadId, key, title, description, type,
     type,
     genres: Array.isArray(genres) ? genres : (typeof genres === 'string' ? genres.split(',') : []),
     tags: Array.isArray(tags) ? tags : (typeof tags === 'string' ? tags.split(',') : []),
-
+    thumbnailUrl: finalThumbnailUrl,
+    visibility: selectedVisibility,
+    isPremium: isPrem,
+    isPublished: selectedVisibility === 'public' || selectedVisibility === 'unlisted',
+    reviewStatus: isApproved ? 'approved' : 'draft',
+    ...(isApproved ? { reviewedAt: new Date(), reviewedBy: userId } : {}),
     transcodingStatus: 'processing',
   });
 
@@ -279,12 +294,16 @@ const deleteMedia = async (userId, mediaId) => {
 
 const initiateThumbnailUpload = async (userId, mediaId, { filename, contentType }) => {
   const log = createRequestLogger({ userId });
-  log.info(`Initiating thumbnail upload for mediaId: ${mediaId}, file: ${filename}`);
+  log.info(`Initiating thumbnail upload for mediaId: ${mediaId || 'new'}, file: ${filename}`);
 
-  const media = await Media.findById(mediaId);
-  if (!media || String(media.uploadedBy) !== String(userId)) throw new Error('Media not found or unauthorized');
+  if (mediaId) {
+    const media = await Media.findById(mediaId);
+    if (!media || String(media.uploadedBy) !== String(userId)) throw new Error('Media not found or unauthorized');
+  }
 
-  const key = `thumbnails/${userId}/${mediaId}/${uuidv4()}/${filename}`;
+  const key = mediaId
+    ? `thumbnails/${userId}/${mediaId}/${uuidv4()}/${filename}`
+    : `thumbnails/${userId}/uploads/${uuidv4()}/${filename}`;
 
   const command = new PutObjectCommand({
     Bucket: process.env.AWS_S3_BUCKET,
@@ -300,14 +319,14 @@ const initiateThumbnailUpload = async (userId, mediaId, { filename, contentType 
 
 const uploadThumbnail = async (userId, mediaId, key) => {
   const log = createRequestLogger({ userId });
-  log.info(`Completing thumbnail upload for mediaId: ${mediaId}`);
+  log.info(`Compleating thumbnail upload for mediaId: ${mediaId}`);
 
   const media = await Media.findById(mediaId);
   if (!media || String(media.uploadedBy) !== String(userId)) throw new Error('Media not found or unauthorized');
 
   if(media.reviewStatus==='pending')throw new Error('Decide the review before changing artwork');
-  if (!key.startsWith(`thumbnails/${userId}/${mediaId}/`)) throw new Error('Invalid thumbnail key');
-  const thumbnailUrl = `${process.env.AWS_S3_BUCKET_URL}/${key}`;
+  if (!key.startsWith(`thumbnails/${userId}/`)) throw new Error('Invalid thumbnail key');
+  const thumbnailUrl = encodeURI(`${process.env.AWS_S3_BUCKET_URL}/${key}`);
   media.thumbnailUrl = thumbnailUrl;
   await media.save();
 

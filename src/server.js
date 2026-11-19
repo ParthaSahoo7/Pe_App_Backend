@@ -28,6 +28,17 @@ const startServer = async () => {
     app.listen(PORT, () => {
       logger.info(`✅ Server running on http://localhost:${PORT}`);
       console.log(`✅ Server running on http://localhost:${PORT}`);
+
+      // Background reconciler for AWS MediaConvert transcoding jobs
+      const INGEST_POLL_INTERVAL_MS = 30000; // 30 seconds
+      setInterval(async () => {
+        try {
+          const { reconcileIngest } = await import('./modules/media/ingestService.js');
+          await reconcileIngest();
+        } catch {
+          // Silent catch for transient errors
+        }
+      }, INGEST_POLL_INTERVAL_MS);
     });
   } catch (serverError) {
     logger.error('❌ Failed to start server:', serverError);

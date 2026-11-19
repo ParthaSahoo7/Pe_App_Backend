@@ -10,7 +10,11 @@
     "reconcile:purchases": "node scripts/reconcile-purchases.js",
     "reconcile:ingest": "node scripts/reconcile-ingest.js",
     "reconcile:orders": "node scripts/expire-orders.js",
-    "deliver:pushes": "node scripts/deliver-pushes.js"
+    "deliver:pushes": "node scripts/deliver-pushes.js",
+    "seed:admin": "node scripts/seed-admin.js",
+    "seed:artists": "node scripts/seed-artists.js",
+    "seed:merchandise": "node scripts/seed-merchandise.js",
+    "setup:cors": "node scripts/setup-s3-cors.js"
   },
   "keywords": [],
   "author": "",

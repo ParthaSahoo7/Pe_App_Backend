@@ -11,6 +11,7 @@ import express from 'express';
 import { check } from 'express-validator';
 import authorizeUser, {requireRole} from '../../middlewares/authorizeUser.js';
 import artistController from './artistController.js';
+import { cacheMiddleware } from '../../utils/cache.js';
 
 const router = express.Router();
 
@@ -18,6 +19,7 @@ const router = express.Router();
 router.get(
   '/',
   authorizeUser,
+  cacheMiddleware(60, 'artist:all'),
   artistController.getAllArtists
 );
 

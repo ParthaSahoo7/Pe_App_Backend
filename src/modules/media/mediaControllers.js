@@ -133,8 +133,11 @@ const completeUploadController = async (req, res) => {
       type,
       genres,
       tags,
-      
       parts,
+      thumbnailKey,
+      thumbnailUrl,
+      visibility,
+      isPremium,
     } = req.body;
     const userId = req.user.userId;
 
@@ -154,8 +157,11 @@ const completeUploadController = async (req, res) => {
         : typeof tags === "string"
         ? tags.split(",")
         : [],
-      
       parts,
+      thumbnailKey,
+      thumbnailUrl,
+      visibility,
+      isPremium,
     });
 
     return res.status(200).json(

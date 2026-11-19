@@ -95,26 +95,27 @@ router.get(
   mediaLibraryController.getWatchingHistory
 );
 
-// Favourite Routes
+// Favourite Routes (supporting both /favourites and /favorites)
 router.post(
-  '/favourites',
+  ['/favourites', '/favorites'],
   authorizeUser,
   [check('mediaId', 'Valid media ID is required').isMongoId()],
   mediaLibraryController.addToFavourites
 );
 
 router.delete(
-  '/favourites/:mediaId',
+  ['/favourites/:mediaId', '/favorites/:mediaId'],
   authorizeUser,
   [check('mediaId', 'Valid media ID is required').isMongoId()],
   mediaLibraryController.removeFromFavourites
 );
 
 router.get(
-  '/favourites',
+  ['/favourites', '/favorites'],
   authorizeUser,
   mediaLibraryController.getFavourites
 );
+
 
 // Watch Later Routes
 router.post(

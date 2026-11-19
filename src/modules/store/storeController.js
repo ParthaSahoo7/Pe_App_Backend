@@ -74,12 +74,9 @@ const getAllProductsController = async (req, res) => {
   log.info("Fetching all products");
   try {
     const products = await storeService.getAllProducts(log);
-    if (!products || products.length === 0) {
-      log.warn("No products found");
-      return res.status(404).json(errorResponse({ message: "No products found" }, 404));
-    }
-    log.info("Products fetched successfully", { count: products.length });
-    return res.status(200).json(successResponse(products, "Products fetched successfully", 200));
+    const list = Array.isArray(products) ? products : [];
+    log.info("Products fetched successfully", { count: list.length });
+    return res.status(200).json(successResponse(list, "Products fetched successfully", 200));
   } catch (error) {
     log.error("Error fetching products", { error: error.message });
     return res.status(error.status || 500).json(errorResponse({ message: "Failed to fetch products. Please try again." }, 500));
@@ -154,11 +151,7 @@ const getCartController = async (req, res) => {
   
   log.info("Fetching cart for user", { userId: req.user.userId });
   try {
-    const cart = await storeService.getCart(req.user.userId, log);
-    if (!cart) {
-      log.warn("Cart not found for user", { userId: req.user.userId });
-      return res.status(404).json(errorResponse({ message: "Cart not found" }, 404));
-    }
+    const cart = (await storeService.getCart(req.user.userId, log)) || { user: req.user.userId, items: [] };
     log.info("Cart fetched successfully", { userId: req.user.userId });
     return res.status(200).json(successResponse(cart, "Cart fetched successfully", 200));
   } catch (error) {
@@ -173,7 +166,11 @@ const checkoutController = async (req, res) => {
   const log = createRequestLogger(req);
   log.info("Checking out cart for user", { userId: req.user.userId });
   try {
-    const order = await storeService.checkout(req.user.userId, { addressId: req.body.addressId, checkoutKey: req.headers['idempotency-key'] });
+    const order = await storeService.checkout(req.user.userId, {
+      addressId: req.body.addressId,
+      checkoutKey: req.headers['idempotency-key'],
+      couponCode: req.body.couponCode,
+    });
     if (!order) {
       log.warn("Cart is empty for user", { userId: req.user.userId });
       return res.status(400).json(errorResponse({ message: "Cart is empty" }, 400));
@@ -192,12 +189,9 @@ const getOrderHistoryController = async (req, res) => {
   log.info("Fetching order history for user", { userId: req.user.userId });
   try {
     const orders = await storeService.getOrderHistory(req.user.userId, log);
-    if (!orders || orders.length === 0) {
-      log.warn("No orders found for user", { userId: req.user.userId });
-      return res.status(404).json(errorResponse({ message: "No orders found" }, 404));
-    }
-    log.info("Order history fetched successfully", { userId: req.user.userId, count: orders.length });
-    return res.status(200).json(successResponse(orders, "Order history fetched successfully", 200));
+    const list = Array.isArray(orders) ? orders : [];
+    log.info("Order history fetched successfully", { userId: req.user.userId, count: list.length });
+    return res.status(200).json(successResponse(list, "Order history fetched successfully", 200));
   } catch (error) {
     log.error("Error fetching order history", { error: error.message });
     return res.status(error.status || 500).json(errorResponse({ message: error.message }, 500));
@@ -222,6 +216,57 @@ const getOrderByIdController = async (req, res) => {
   }
 };
 
+// validate coupon controller
+const validateCouponController = async (req, res) => {
+  const log = createRequestLogger(req);
+  log.info("Validating coupon", { code: req.body.code, subtotal: req.body.subtotal });
+  try {
+    const result = await storeService.validateCoupon(req.body.code, req.body.subtotal);
+    return res.status(200).json(successResponse(result, "Coupon applied successfully", 200));
+  } catch (error) {
+    log.warn("Coupon validation error", { error: error.message });
+    return res.status(error.status || 400).json(errorResponse({ message: error.message }, error.status || 400));
+  }
+};
+
+// get coupons list controller
+const getCouponsController = async (req, res) => {
+  try {
+    const coupons = await storeService.getCoupons();
+    return res.status(200).json(successResponse(coupons, "Coupons fetched successfully", 200));
+  } catch (error) {
+    return res.status(error.status || 500).json(errorResponse({ message: error.message }, 500));
+  }
+};
+
+// get product reviews controller
+const getProductReviewsController = async (req, res) => {
+  try {
+    const reviews = await storeService.getProductReviews(req.params.id);
+    return res.status(200).json(successResponse(reviews, "Product reviews fetched successfully", 200));
+  } catch (error) {
+    return res.status(error.status || 500).json(errorResponse({ message: error.message }, 500));
+  }
+};
+
+// add product review controller
+const addProductReviewController = async (req, res) => {
+  const log = createRequestLogger(req);
+  log.info("Adding product review", { productId: req.params.id, userId: req.user.userId });
+  try {
+    const review = await storeService.addProductReview(req.user.userId, {
+      productId: req.params.id,
+      rating: req.body.rating,
+      comment: req.body.comment,
+      photos: req.body.photos,
+    });
+    return res.status(201).json(successResponse(review, "Review submitted successfully! +50 Loyalty Points earned.", 201));
+  } catch (error) {
+    log.error("Error submitting review", { error: error.message });
+    return res.status(error.status || 400).json(errorResponse({ message: error.message }, error.status || 400));
+  }
+};
+
 export default {
   createProductController,
   updateProductController,
@@ -234,4 +279,8 @@ export default {
   checkoutController,
   getOrderHistoryController,
   getOrderByIdController,
+  validateCouponController,
+  getCouponsController,
+  getProductReviewsController,
+  addProductReviewController,
 };

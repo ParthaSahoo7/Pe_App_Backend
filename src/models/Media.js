@@ -62,6 +62,8 @@ const MediaSchema = new Schema({
   },
   mediaConvertJobId: { type: String },
   captionsUrl: { type: String },
+  isDeleted: { type: Boolean, default: false, index: true },
+  deletedAt: { type: Date },
   views: { type: Number, default: 0 },
   likeCount: { type: Number, default: 0 },
   dislikeCount: { type: Number, default: 0 },
