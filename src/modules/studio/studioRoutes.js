@@ -42,17 +42,29 @@ async function transaction(req, actionName, target, fn) {
     throw error;
   });
 }
-router.get('/me',action(async(req,res)=>res.json({data:{role:req.user.role,application:await Application.findOne({userId:req.user.userId}).lean(),artist:await Artist.findOne({ownerId:req.user.userId}).select('name bio isActive').lean()}})));
+router.get('/me',action(async(req,res)=>res.json({data:{role:req.user.role,application:await Application.findOne({userId:req.user.userId}).lean(),artist:await Artist.findOne({ownerId:req.user.userId}).select('name bio isActive profilePicture genres socialLinks').lean()}})));
 router.put('/application',action(async(req,res)=>{
  if(req.user.role==='admin')throw httpError(400,'Administrators do not need to apply.');
  const stageName=text(req.body.stageName,'artist name',100,true),bio=text(req.body.bio,'biography',5000,true),portfolioUrl=text(req.body.portfolioUrl||'','portfolio URL',2000);
  if(portfolioUrl){try{if(new URL(portfolioUrl).protocol!=='https:')throw Error();}catch{throw httpError(400,'Use an HTTPS portfolio URL.');}}
  if(req.body.rightsConfirmed!==true)throw httpError(400,'Confirm that you can submit this content.');
+ const profilePicture=typeof req.body.profilePicture==='string'&&req.body.profilePicture.trim()?req.body.profilePicture.trim().slice(0,2000):'';
+ if(profilePicture){try{if(!['http:','https:'].includes(new URL(profilePicture).protocol))throw Error();}catch{throw httpError(400,'Enter a valid profile picture URL.');}}
+ const genres=Array.isArray(req.body.genres)?req.body.genres.filter(g=>typeof g==='string'&&g.trim()).map(g=>g.trim().toLowerCase().slice(0,50)).slice(0,20):[];
+ const socialLinks={};
+ if(req.body.socialLinks&&typeof req.body.socialLinks==='object'&&!Array.isArray(req.body.socialLinks)){
+  for(const k of ['spotify','instagram','twitter','youtube','website']){
+   if(typeof req.body.socialLinks[k]==='string'&&req.body.socialLinks[k].trim()){
+    socialLinks[k]=req.body.socialLinks[k].trim().slice(0,500);
+   }
+  }
+ }
  await transaction(req,'artist.application.submit',req.user.userId,async session=>{
   const previous=await Application.findOne({userId:req.user.userId}).session(session);
   if(previous?.status==='pending')throw httpError(409,'Your application is already awaiting review.');
-  if(previous){Object.assign(previous,{stageName,bio,portfolioUrl,rightsConfirmed:true,status:'pending',revision:previous.revision+1,reviewNote:'',reviewedAt:null,reviewedBy:null});await previous.save({session});}
-  else await Application.create([{userId:req.user.userId,stageName,bio,portfolioUrl,rightsConfirmed:true}],{session});
+  const appData={stageName,bio,portfolioUrl,profilePicture:profilePicture||undefined,genres,socialLinks,rightsConfirmed:true,status:'pending',reviewNote:'',reviewedAt:null,reviewedBy:null};
+  if(previous){Object.assign(previous,appData,{revision:previous.revision+1});await previous.save({session});}
+  else await Application.create([{userId:req.user.userId,...appData}],{session});
  });res.json({data:{submitted:true}});
 }));
 router.get('/content',action(async(req,res)=>{await creator(req);res.json({data:await Media.find({uploadedBy:req.user.userId}).select(safeFields).sort({updatedAt:-1,_id:-1}).skip((page(req)-1)*30).limit(30).lean()});}));
@@ -99,7 +111,11 @@ router.post('/applications/:id/review',requireRole('admin'),action(async(req,res
   if(String(application.userId)===req.user.userId)throw httpError(403,'You cannot approve your own application.');
   if(decision==='approved'){
    const user=await User.findById(application.userId).session(session);if(!user||user.role==='admin'||user.isBan||user.isDeleted||user.isDeactivated)throw httpError(409,'Applicant account is unavailable.');
-   await Artist.findOneAndUpdate({ownerId:user._id},{$set:{name:application.stageName,bio:application.bio,isActive:true}},{upsert:true,runValidators:true,session});
+   const artistUpdate={name:application.stageName,bio:application.bio,isActive:true};
+   if(application.profilePicture)artistUpdate.profilePicture=application.profilePicture;
+   if(Array.isArray(application.genres)&&application.genres.length)artistUpdate.genres=application.genres;
+   if(application.socialLinks)artistUpdate.socialLinks=application.socialLinks;
+   await Artist.findOneAndUpdate({ownerId:user._id},{$set:artistUpdate},{upsert:true,runValidators:true,session});
    user.role='artist';await user.save({session});
   }
   Object.assign(application,{status:decision,reviewNote:note,reviewedBy:req.user.userId,reviewedAt:new Date()});await application.save({session});
