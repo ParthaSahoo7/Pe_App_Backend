@@ -18,7 +18,7 @@ router.use(authorizeUser);
 const action = fn => (req,res,next) => Promise.resolve(fn(req,res)).catch(next);
 const id = value => { if(typeof value!=='string'||!mongoose.isValidObjectId(value))throw httpError(400,'Invalid ID.');return value; };
 const mediaFields='title type thumbnailUrl isPremium genres tags duration language';
-const productFields='name description price images stock category sizeGuide';
+const productFields='name description price compareAtPrice images stock category sizeGuide';
 router.get('/artists/following',action(async(req,res)=>{
  const follows=await Follow.find({userId:req.user.userId,isActive:true}).sort({followedAt:-1}).limit(100).populate({path:'artistId',match:{isActive:true},select:'name bio profilePicture'}).lean();
  res.json({data:follows.filter(x=>x.artistId)});
