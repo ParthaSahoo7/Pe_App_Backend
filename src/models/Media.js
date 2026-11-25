@@ -19,6 +19,8 @@ const MediaSchema = new Schema({
   availableFrom: Date,
   availableUntil: Date,
   lyrics: { language: String, text: String, lines: [{ time: Number, text: String }] },
+  artist: { type: Schema.Types.ObjectId, ref: 'Artist' },
+  artistName: { type: String },
   title: { type: String, required: true },
   description: { type: String },
   type: {

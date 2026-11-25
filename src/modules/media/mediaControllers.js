@@ -138,6 +138,8 @@ const completeUploadController = async (req, res) => {
       thumbnailUrl,
       visibility,
       isPremium,
+      artistId,
+      name,
     } = req.body;
     const userId = req.user.userId;
 
@@ -162,6 +164,8 @@ const completeUploadController = async (req, res) => {
       thumbnailUrl,
       visibility,
       isPremium,
+      artistId,
+      name,
     });
 
     return res.status(200).json(

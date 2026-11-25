@@ -38,6 +38,7 @@ import { MediaConvertClient, CreateJobCommand,GetJobCommand } from '@aws-sdk/cli
 import Media from '../../models/Media.js';
 import MediaVariant from '../../models/MediaVariant.js';
 import UserAuth from '../../models/UserAuth.js';
+import Artist from '../../models/Artist.js';
 import { createRequestLogger } from '../../utils/requestLogger.js';
 import dotenv from 'dotenv';
 dotenv.config();
@@ -105,7 +106,7 @@ const getPresignedUrls = async (userId, uploadId, key, partNumbers) => {
   return urls;
 };
 
-const completeUpload = async (userId, { uploadId, key, title, description, type, genres, tags, parts, thumbnailKey, thumbnailUrl, visibility, isPremium }) => {
+const completeUpload = async (userId, { uploadId, key, title, description, type, genres, tags, parts, thumbnailKey, thumbnailUrl, visibility, isPremium, artistId, name }) => {
   const log = createRequestLogger({ userId });
   log.info(`Completing multipart upload for key: ${key}`);
 
@@ -148,9 +149,20 @@ const completeUpload = async (userId, { uploadId, key, title, description, type,
   const isPrem = Boolean(isPremium === true || isPremium === 'true');
   const isApproved = uploaderType === 'admin' || selectedVisibility === 'public' || selectedVisibility === 'unlisted';
 
+  // Resolve artist record if specified
+  let resolvedArtistId = artistId || null;
+  if (!resolvedArtistId && name) {
+    try {
+      const matched = await Artist.findOne({ name: new RegExp(`^${name.trim()}$`, 'i') });
+      if (matched) resolvedArtistId = matched._id;
+    } catch (_) {}
+  }
+
   const media = new Media({
     uploadedBy: userId,
     uploaderType,
+    artist: resolvedArtistId,
+    artistName: name ? name.trim() : '',
     s3KeyOriginal: key,
     uploadId,
     title,
@@ -168,6 +180,16 @@ const completeUpload = async (userId, { uploadId, key, title, description, type,
   });
 
   await media.save();
+
+  // Link media item to artist discography if artist identified
+  if (resolvedArtistId) {
+    try {
+      await Artist.findByIdAndUpdate(resolvedArtistId, { $addToSet: { media: media._id } });
+      log.info(`Linked media ${media._id} to artist ${resolvedArtistId}`);
+    } catch (linkErr) {
+      log.warn(`Could not link media to artist ${resolvedArtistId}: ${linkErr.message}`);
+    }
+  }
 
   const job = await createMediaConvertJob(media);
   media.mediaConvertJobId = job.Job.Id;
