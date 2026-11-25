@@ -5,7 +5,7 @@ import { createRequestLogger } from '../../utils/requestLogger.js';
 
 const getAllSubscriptions = async (req, res) => {
     const log = createRequestLogger(req);
-    log.info('Fetching all subscriptions for user', { userId: req.user.userId });
+    log.info('Fetching all subscriptions for user', { userId: req.user?.userId || 'guest' });
 
     try {
         const subscriptions = await subscriptionServices.getAllSubscriptions(log);

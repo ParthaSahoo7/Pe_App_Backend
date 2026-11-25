@@ -7,9 +7,8 @@ const router = express.Router();
 
 router.get(
     '/',
-    authorizeUser,
     subscriptionControllers.getAllSubscriptions
-)
+);
 
 router.get(
     '/:subscriptionId',

@@ -9,6 +9,7 @@ const schema = new mongoose.Schema({
  inventoryReleased: { type: Boolean, default: false },
  taxCalculationId: String, taxTransactionId: String, taxReversalId: String,
  reservationExpiresAt: Date, stripePaymentIntentId: String, trackingNumber: String,
+ carrier: { type: String, default: 'USPS' }, trackingUrl: String,
 }, { timestamps: true });
 schema.index({ user: 1, checkoutKey: 1 }, { unique: true });
 export default mongoose.model('Order', schema);

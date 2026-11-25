@@ -17,6 +17,8 @@ import Order from '../../models/Order.js';
 import Subscription from '../../models/Subscription.js';
 import Audit from '../../models/AuditEvent.js';
 import HeroBanner from '../../models/HeroBanner.js';
+import RadioStation from '../../models/RadioStation.js';
+import Notification from '../../models/Notification.js';
 import {httpError} from '../../utils/security.js';
 import { invalidateCache } from '../../utils/cache.js';
 import { reconcileIngest, submitMediaJob } from '../media/ingestService.js';
@@ -940,7 +942,7 @@ router.get('/orders/:id', action(async (req, res) => {
 
 router.patch('/orders/:id', action(async (req, res) => {
   const orderId = id(req.params.id);
-  const { status, trackingNumber } = req.body;
+  const { status, trackingNumber, carrier, trackingUrl } = req.body;
   if (!['paid', 'shipped', 'delivered', 'cancelled', 'refunded'].includes(status)) {
     throw httpError(400, 'Invalid fulfillment status.');
   }
@@ -948,7 +950,7 @@ router.patch('/orders/:id', action(async (req, res) => {
     throw httpError(400, 'Tracking number is required when shipping an order.');
   }
 
-  const order = await audited(req, 'order.fulfill', orderId, ['status', 'trackingNumber'], async session => {
+  const order = await audited(req, 'order.fulfill', orderId, ['status', 'trackingNumber', 'carrier'], async session => {
     const existing = await Order.findById(orderId).session(session);
     if (!existing) throw httpError(404, 'Order not found.');
 
@@ -958,6 +960,8 @@ router.patch('/orders/:id', action(async (req, res) => {
 
     const updateFields = { status };
     if (trackingNumber !== undefined) updateFields.trackingNumber = trackingNumber.trim();
+    if (carrier !== undefined) updateFields.carrier = carrier.trim();
+    if (trackingUrl !== undefined) updateFields.trackingUrl = trackingUrl.trim();
 
     const item = await Order.findByIdAndUpdate(
       orderId,
@@ -966,6 +970,21 @@ router.patch('/orders/:id', action(async (req, res) => {
     )
       .populate('user', 'username email')
       .populate('items.product', 'name price images category');
+
+    // Notify user in-app
+    if (['shipped', 'delivered'].includes(status) && existing.user) {
+      const carrierName = updateFields.carrier || existing.carrier || 'Carrier';
+      const trackCode = updateFields.trackingNumber || existing.trackingNumber || '';
+      await Notification.create({
+        userId: existing.user,
+        title: status === 'shipped' ? 'Order Shipped 📦' : 'Order Delivered 🎉',
+        message: status === 'shipped'
+          ? `Your order #${String(orderId).slice(-6)} was shipped via ${carrierName}. Tracking: ${trackCode}`
+          : `Your order #${String(orderId).slice(-6)} has been successfully delivered!`,
+        type: 'order',
+        link: '/(tabs)/profile/orderHistory',
+      }).catch(() => {});
+    }
 
     return item;
   });
@@ -1151,6 +1170,26 @@ router.post('/broadcast', action(async (req, res) => {
     }).catch(() => {});
   }
 
+  // Also distribute in-app notification to active users
+  try {
+    const activeUsers = await User.find({ isDeleted: { $ne: true }, isDeactivated: { $ne: true } })
+      .select('_id')
+      .limit(1000)
+      .lean();
+    if (activeUsers.length > 0) {
+      const notifs = activeUsers.map((u) => ({
+        userId: u._id,
+        title: title.trim(),
+        message: body.trim(),
+        type: category === 'orders' ? 'order' : 'release',
+        link: data?.link || '',
+      }));
+      await Notification.insertMany(notifs, { ordered: false }).catch(() => {});
+    }
+  } catch (err) {
+    // Non-fatal broadcast notification error
+  }
+
   await audited(req, 'push.broadcast', eventKey, ['title', 'body', 'category'], async () => {});
   res.json({
     data: {
@@ -1171,6 +1210,23 @@ router.delete('/broadcasts/:id', action(async (req, res) => {
   if (!delivery) throw httpError(404, 'Broadcast delivery not found.');
   await audited(req, 'push.cancel', deliveryId, ['status'], async () => delivery);
   res.json({ data: { cancelled: true, deliveryId } });
+}));
+
+router.post('/hero-banners/image-presigned', action(async (req, res) => {
+  const { filename, contentType } = req.body;
+  if (!filename || typeof filename !== 'string') throw httpError(400, 'Filename is required.');
+  const allowed = ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif'];
+  const resolvedType = allowed.includes(contentType) ? contentType : 'image/jpeg';
+  const cleanName = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const key = `banners/admin/${uuidv4()}/${cleanName}`;
+  const command = new PutObjectCommand({
+    Bucket: process.env.AWS_S3_BUCKET,
+    Key: key,
+    ContentType: resolvedType,
+  });
+  const presignedUrl = await getSignedUrl(s3Client, command, { expiresIn: 3600 });
+  const publicUrl = `${process.env.AWS_S3_BUCKET_URL}/${key}`;
+  res.json({ data: { presignedUrl, key, publicUrl } });
 }));
 
 router.get('/hero-banners', action(async (req, res) => {
@@ -1212,6 +1268,91 @@ router.delete('/hero-banners/:id', action(async (req, res) => {
     return deleted;
   });
   res.json({ data: { deleted: true, bannerId } });
+}));
+
+// Radio Stations Management
+router.post('/radio-stations/image-presigned', action(async (req, res) => {
+  const { filename, contentType } = req.body;
+  if (!filename || typeof filename !== 'string') throw httpError(400, 'Filename is required.');
+  const allowed = ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif'];
+  const resolvedType = allowed.includes(contentType) ? contentType : 'image/jpeg';
+  const cleanName = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const key = `radio/covers/${uuidv4()}_${cleanName}`;
+  const command = new PutObjectCommand({
+    Bucket: process.env.AWS_S3_BUCKET,
+    Key: key,
+    ContentType: resolvedType,
+  });
+  const presignedUrl = await getSignedUrl(s3Client, command, { expiresIn: 3600 });
+  const publicUrl = `${process.env.AWS_S3_BUCKET_URL}/${key}`;
+  res.json({ data: { presignedUrl, key, publicUrl } });
+}));
+
+router.get('/radio-stations', action(async (req, res) => {
+  const stations = await RadioStation.find()
+    .populate('curatedMediaIds', 'title type thumbnailUrl duration genres isPremium')
+    .sort({ order: 1, createdAt: 1 })
+    .lean();
+  res.json({ data: stations });
+}));
+
+router.post('/radio-stations', action(async (req, res) => {
+  const patch = pick(req.body, [
+    'name',
+    'tagline',
+    'genre',
+    'color',
+    'badge',
+    'listeners',
+    'streamUrl',
+    'coverImage',
+    'curatedMediaIds',
+    'isActive',
+    'order',
+  ]);
+  if (!patch.name || typeof patch.name !== 'string' || !patch.name.trim()) {
+    throw httpError(400, 'Station name is required.');
+  }
+
+  const stationId = new mongoose.Types.ObjectId();
+  const station = await audited(req, 'radioStation.create', stationId, Object.keys(patch), async session => {
+    return (await RadioStation.create([{ _id: stationId, ...patch }], { session }))[0];
+  });
+  res.status(201).json({ data: station });
+}));
+
+router.patch('/radio-stations/:id', action(async (req, res) => {
+  const stationId = id(req.params.id);
+  const patch = pick(req.body, [
+    'name',
+    'tagline',
+    'genre',
+    'color',
+    'badge',
+    'listeners',
+    'streamUrl',
+    'coverImage',
+    'curatedMediaIds',
+    'isActive',
+    'order',
+  ]);
+
+  const station = await audited(req, 'radioStation.update', stationId, Object.keys(patch), async session => {
+    const updated = await RadioStation.findByIdAndUpdate(stationId, { $set: patch }, { new: true, session });
+    if (!updated) throw httpError(404, 'Radio station not found.');
+    return updated;
+  });
+  res.json({ data: station });
+}));
+
+router.delete('/radio-stations/:id', action(async (req, res) => {
+  const stationId = id(req.params.id);
+  await audited(req, 'radioStation.delete', stationId, ['deleted'], async session => {
+    const deleted = await RadioStation.findByIdAndDelete(stationId).session(session);
+    if (!deleted) throw httpError(404, 'Radio station not found.');
+    return deleted;
+  });
+  res.json({ data: { deleted: true, stationId } });
 }));
 
 export default router;

@@ -73,8 +73,15 @@ app.use(assignLogId);
 app.use(responseLogger);
 app.use(catalogProjection);
 
+import radioRoutes from './modules/radio/radioRoutes.js';
+import notificationRoutes from './modules/notification/notificationRoutes.js';
+import profileRoutes from './modules/profile/profileRoutes.js';
+
 // Routes
 app.use('/api/v1/push',pushRoutes);
+app.use('/api/v1/radio', radioRoutes);
+app.use('/api/v1/notifications', notificationRoutes);
+app.use('/api/v1/profile', profileRoutes);
 app.use('/api/v1/experience', experienceRoutes);
 app.use('/api/v1/studio',studioRoutes);
 app.use('/api/v1/admin', adminRoutes);

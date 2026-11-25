@@ -14,11 +14,35 @@ import WatchingHistory from '../../models/WatchingHistory.js';
 import Preferences from '../../models/ExperiencePreferences.js';
 import { httpError } from '../../utils/security.js';
 const router = express.Router();
-router.use(authorizeUser);
 const action = fn => (req,res,next) => Promise.resolve(fn(req,res)).catch(next);
 const id = value => { if(typeof value!=='string'||!mongoose.isValidObjectId(value))throw httpError(400,'Invalid ID.');return value; };
 const mediaFields='title type thumbnailUrl isPremium genres tags duration language';
 const productFields='name description price compareAtPrice images stock category sizeGuide';
+
+// Public Catalog Search (Accessible to Guests and Authenticated Users)
+router.get('/search',action(async(req,res)=>{
+ const q=typeof req.query.q==='string'?req.query.q.trim().slice(0,100):'';
+ const type=typeof req.query.type==='string'?req.query.type:'';
+ if(!['','music','movie','podcast','product'].includes(type))throw httpError(400,'Invalid search category.');
+ const page=Math.min(1000,Math.max(1,parseInt(req.query.page,10)||1)),limit=20;
+ const pattern=q.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+ const pipeline=[{$match:{...publicMedia(),...(type&&type!=='product'?{type}:{}),...(type==='product'?{_id:null}:{}),...(q?{title:{$regex:pattern,$options:'i'}}:{})}},
+  {$project:{title:1,thumbnailUrl:1,type:1,isPremium:1,createdAt:1,kind:{$literal:'media'}}}];
+ if(!type||type==='product')pipeline.push({$unionWith:{coll:Product.collection.name,pipeline:[{$match:{isActive:{$ne:false},...(q?{name:{$regex:pattern,$options:'i'}}:{})}},{$project:{title:'$name',thumbnailUrl:{$arrayElemAt:['$images',0]},type:{$literal:'product'},kind:{$literal:'product'},price:1,stock:1,createdAt:1}}]}});
+ pipeline.push({$sort:{createdAt:-1,kind:1,_id:1}},{$skip:(page-1)*limit},{$limit:limit+1});
+ const items=await Media.aggregate(pipeline).option({maxTimeMS:5000});res.json({data:{items:items.slice(0,limit),hasMore:items.length>limit}});
+}));
+
+// Public Related Media & Products
+router.get('/related/:mediaId',action(async(req,res)=>{
+ const media=await Media.findOne({_id:id(req.params.mediaId),...publicMedia()}).select('relatedMediaIds relatedProductIds').lean();
+ if(!media)throw httpError(404,'Content unavailable.');
+ const [titles,products]=await Promise.all([Media.find({_id:{$in:media.relatedMediaIds||[]},...publicMedia()}).select(mediaFields).limit(20).lean(),Product.find({_id:{$in:media.relatedProductIds||[]},isActive:{$ne:false}}).select(productFields).limit(20).lean()]);
+ res.json({data:{titles,products}});
+}));
+
+// User Protected Experience Endpoints
+router.use(authorizeUser);
 router.get('/artists/following',action(async(req,res)=>{
  const follows=await Follow.find({userId:req.user.userId,isActive:true}).sort({followedAt:-1}).limit(100).populate({path:'artistId',match:{isActive:true},select:'name bio profilePicture'}).lean();
  res.json({data:follows.filter(x=>x.artistId)});
@@ -65,25 +89,7 @@ router.put('/wishlist/:productId',action(async(req,res)=>{
  res.json({data:{saved:true}});
 }));
 router.delete('/wishlist/:productId',action(async(req,res)=>{await Wishlist.deleteOne({userId:req.user.userId,productId:id(req.params.productId)});res.json({data:{saved:false}});}));
-router.get('/search',action(async(req,res)=>{
- const q=typeof req.query.q==='string'?req.query.q.trim().slice(0,100):'';
- const type=typeof req.query.type==='string'?req.query.type:'';
- if(!['','music','movie','podcast','product'].includes(type))throw httpError(400,'Invalid search category.');
- const page=Math.min(1000,Math.max(1,parseInt(req.query.page,10)||1)),limit=20;
- const pattern=q.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
- // One aggregation provides deterministic pagination across both collections.
- const pipeline=[{$match:{...publicMedia(),...(type&&type!=='product'?{type}:{}),...(type==='product'?{_id:null}:{}),...(q?{title:{$regex:pattern,$options:'i'}}:{})}},
-  {$project:{title:1,thumbnailUrl:1,type:1,isPremium:1,createdAt:1,kind:{$literal:'media'}}}];
- if(!type||type==='product')pipeline.push({$unionWith:{coll:Product.collection.name,pipeline:[{$match:{isActive:{$ne:false},...(q?{name:{$regex:pattern,$options:'i'}}:{})}},{$project:{title:'$name',thumbnailUrl:{$arrayElemAt:['$images',0]},type:{$literal:'product'},kind:{$literal:'product'},price:1,stock:1,createdAt:1}}]}});
- pipeline.push({$sort:{createdAt:-1,kind:1,_id:1}},{$skip:(page-1)*limit},{$limit:limit+1});
- const items=await Media.aggregate(pipeline).option({maxTimeMS:5000});res.json({data:{items:items.slice(0,limit),hasMore:items.length>limit}});
-}));
-router.get('/related/:mediaId',action(async(req,res)=>{
- const media=await Media.findOne({_id:id(req.params.mediaId),...publicMedia()}).select('relatedMediaIds relatedProductIds').lean();
- if(!media)throw httpError(404,'Content unavailable.');
- const [titles,products]=await Promise.all([Media.find({_id:{$in:media.relatedMediaIds||[]},...publicMedia()}).select(mediaFields).limit(20).lean(),Product.find({_id:{$in:media.relatedProductIds||[]},isActive:{$ne:false}}).select(productFields).limit(20).lean()]);
- res.json({data:{titles,products}});
-}));
+
 router.get('/recommendations',action(async(req,res)=>{
  const prefs=await Preferences.findOne({userId:req.user.userId}).lean();
  if(prefs?.recommendations===false)return res.json({data:{items:[],personalized:false}});
