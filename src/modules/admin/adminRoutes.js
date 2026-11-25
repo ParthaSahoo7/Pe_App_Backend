@@ -14,6 +14,8 @@ import authorizeUser,{requireRole} from '../../middlewares/authorizeUser.js';
 import Media from '../../models/Media.js';
 import MediaVariant from '../../models/MediaVariant.js';
 import Order from '../../models/Order.js';
+import Payment from '../../models/Payment.js';
+import Coupon from '../../models/Coupon.js';
 import Subscription from '../../models/Subscription.js';
 import Audit from '../../models/AuditEvent.js';
 import HeroBanner from '../../models/HeroBanner.js';
@@ -991,6 +993,53 @@ router.patch('/orders/:id', action(async (req, res) => {
 
   res.json({ data: order });
 }));
+
+router.post('/orders/:id/refund', action(async (req, res) => {
+  const orderId = id(req.params.id);
+  const existing = await Order.findById(orderId);
+  if (!existing) throw httpError(404, 'Order not found.');
+  if (existing.status === 'refunded') throw httpError(400, 'Order has already been refunded.');
+
+  const payment = await Payment.findOne({ orderId: existing._id });
+  let refundData = null;
+  if (payment && payment.stripePaymentIntentId && process.env.STRIPE_SECRET_KEY) {
+    try {
+      const { getStripe } = await import('../../config/stripe.js');
+      const stripe = getStripe();
+      const refund = await stripe.refunds.create(
+        { payment_intent: payment.stripePaymentIntentId },
+        { idempotencyKey: `admin-refund:${payment._id}` }
+      );
+      payment.refundStatus = 'succeeded';
+      payment.stripeRefundId = refund.id;
+      await payment.save();
+      refundData = { refundId: refund.id, amount: refund.amount };
+    } catch (err) {
+      console.warn('Stripe refund warning:', err.message);
+    }
+  }
+
+  const order = await audited(req, 'order.refund', orderId, ['status'], async (session) => {
+    await releaseInventory(orderId, 'refunded', session);
+    const item = await Order.findByIdAndUpdate(
+      orderId,
+      { $set: { status: 'refunded', refundReason: req.body.reason || 'Admin processed refund' } },
+      { new: true, session }
+    );
+    if (existing.user) {
+      await Notification.create({
+        userId: existing.user,
+        title: 'Refund Processed 💳',
+        message: `Your refund for order #${String(orderId).slice(-6)} has been processed successfully.`,
+        type: 'order',
+        link: '/(tabs)/profile/orderHistory',
+      }).catch(() => {});
+    }
+    return item;
+  });
+
+  res.json({ data: order, refund: refundData });
+}));
 router.post('/orders/:id/notify',action(async(req,res)=>{const order=await Order.findById(id(req.params.id));if(!order||!['shipped','delivered'].includes(order.status))throw httpError(409,'Order is not shipped or delivered.');res.json({data:await queuePush({eventKey:`order:${order.id}:${order.status}`,category:'orders',title:'Order update',body:'Open MusicApp to view your order status.',data:{type:'orders'},userId:order.user})});}));
 router.post('/media/:id/announce',action(async(req,res)=>{if(process.env.PUSH_ENABLED!=='true')throw httpError(503,'Notifications are awaiting developer setup.');const media=await Media.findOne({_id:id(req.params.id),...publicMedia()});if(!media)throw httpError(409,'Publish an available title first.');res.json({data:await queuePush({artistIds:(await ReleaseArtist.find({media:media._id,isActive:true}).select('_id').lean()).map(x=>x._id),eventKey:`release:${media.id}`,category:'releases',title:'New release',body:'A new title is available in MusicApp.',data:{type:'media',id:media.id}})});}));
 router.get('/users',action(async(req,res)=>{
@@ -1353,6 +1402,79 @@ router.delete('/radio-stations/:id', action(async (req, res) => {
     return deleted;
   });
   res.json({ data: { deleted: true, stationId } });
+}));
+
+// Coupons & Discounts Management
+router.get('/coupons', action(async (req, res) => {
+  const coupons = await Coupon.find().sort({ createdAt: -1 }).lean();
+  res.json({ data: coupons });
+}));
+
+router.post('/coupons', action(async (req, res) => {
+  const patch = pick(req.body, [
+    'code',
+    'description',
+    'discountType',
+    'discountValue',
+    'minOrderAmount',
+    'maxDiscountAmount',
+    'usageLimit',
+    'expiresAt',
+    'isActive',
+  ]);
+  if (!patch.code || typeof patch.code !== 'string' || !patch.code.trim()) {
+    throw httpError(400, 'Coupon code is required.');
+  }
+  patch.code = patch.code.toUpperCase().trim();
+  if (patch.discountValue === undefined || patch.discountValue < 0) {
+    throw httpError(400, 'Valid discount value is required.');
+  }
+
+  const existing = await Coupon.findOne({ code: patch.code });
+  if (existing) throw httpError(409, 'A coupon with this code already exists.');
+
+  const couponId = new mongoose.Types.ObjectId();
+  const coupon = await audited(req, 'coupon.create', couponId, Object.keys(patch), async session => {
+    return (await Coupon.create([{ _id: couponId, ...patch }], { session }))[0];
+  });
+  res.status(201).json({ data: coupon });
+}));
+
+router.patch('/coupons/:id', action(async (req, res) => {
+  const couponId = id(req.params.id);
+  const patch = pick(req.body, [
+    'code',
+    'description',
+    'discountType',
+    'discountValue',
+    'minOrderAmount',
+    'maxDiscountAmount',
+    'usageLimit',
+    'expiresAt',
+    'isActive',
+  ]);
+  if (patch.code) {
+    patch.code = patch.code.toUpperCase().trim();
+    const clash = await Coupon.findOne({ code: patch.code, _id: { $ne: couponId } });
+    if (clash) throw httpError(409, 'Another coupon with this code already exists.');
+  }
+
+  const coupon = await audited(req, 'coupon.update', couponId, Object.keys(patch), async session => {
+    const updated = await Coupon.findByIdAndUpdate(couponId, { $set: patch }, { new: true, session });
+    if (!updated) throw httpError(404, 'Coupon not found.');
+    return updated;
+  });
+  res.json({ data: coupon });
+}));
+
+router.delete('/coupons/:id', action(async (req, res) => {
+  const couponId = id(req.params.id);
+  await audited(req, 'coupon.delete', couponId, ['deleted'], async session => {
+    const deleted = await Coupon.findByIdAndDelete(couponId).session(session);
+    if (!deleted) throw httpError(404, 'Coupon not found.');
+    return deleted;
+  });
+  res.json({ data: { deleted: true, couponId } });
 }));
 
 export default router;

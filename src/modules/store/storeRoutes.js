@@ -93,6 +93,12 @@ router.get(
   authorizeUser,
   storeController.getOrderByIdController
 );
+// cancel order
+router.post(
+  '/order/:orderId/cancel',
+  authorizeUser,
+  storeController.cancelOrderController
+);
 
 // Coupons & promo codes
 router.get(

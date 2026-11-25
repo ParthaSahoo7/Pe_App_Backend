@@ -216,6 +216,22 @@ export async function releaseInventory(orderId, status = 'cancelled', session) {
   for (const item of order.items) await Product.updateOne({ _id: item.product }, { $inc: { stock: item.quantity } }, { session });
 }
 
+export async function cancelOrder(orderId, userId, reason = 'User requested cancellation') {
+  const order = await Order.findOne({ _id: orderId, user: userId });
+  if (!order) throw httpError(404, 'Order not found.');
+  if (['cancelled', 'delivered', 'refunded'].includes(order.status)) {
+    throw httpError(400, `Order cannot be cancelled because it is already ${order.status}.`);
+  }
+  if (order.status === 'shipped') {
+    throw httpError(400, 'Order has already been shipped. Please request a return upon delivery.');
+  }
+  await releaseInventory(orderId, 'cancelled');
+  order.status = 'cancelled';
+  order.cancellationReason = reason;
+  await order.save();
+  return order;
+}
+
 export default {
   createProduct,
   updateProduct,
@@ -229,6 +245,7 @@ export default {
   getOrderById,
   getOrderHistory,
   checkout,
+  cancelOrder,
   getCoupons,
   validateCoupon,
   getProductReviews,

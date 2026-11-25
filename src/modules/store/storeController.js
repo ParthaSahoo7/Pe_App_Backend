@@ -267,6 +267,20 @@ const addProductReviewController = async (req, res) => {
   }
 };
 
+// cancel order controller
+const cancelOrderController = async (req, res) => {
+  const log = createRequestLogger(req);
+  log.info("Cancelling order", { orderId: req.params.orderId, userId: req.user.userId });
+  try {
+    const order = await storeService.cancelOrder(req.params.orderId, req.user.userId, req.body.reason);
+    log.info("Order cancelled successfully", { orderId: req.params.orderId });
+    return res.status(200).json(successResponse(order, "Order cancelled successfully", 200));
+  } catch (error) {
+    log.error("Error cancelling order", { error: error.message });
+    return res.status(error.status || 500).json(errorResponse({ message: error.message }, error.status || 500));
+  }
+};
+
 export default {
   createProductController,
   updateProductController,
@@ -279,6 +293,7 @@ export default {
   checkoutController,
   getOrderHistoryController,
   getOrderByIdController,
+  cancelOrderController,
   validateCouponController,
   getCouponsController,
   getProductReviewsController,
