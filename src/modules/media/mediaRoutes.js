@@ -49,8 +49,14 @@ router.post(
   [
     check('uploadId', 'Upload ID is required').notEmpty(),
     check('key', 'S3 key is required').notEmpty(),
-    check('partNumbers', 'Part count must be 1-10000').isInt({ min: 1, max: 10000 }).toInt()
-
+    check('partNumbers', 'Part count must be 1-10000').custom((value, { req }) => {
+      const count = Number(value ?? req.body?.partCount ?? req.body?.count);
+      if (!Number.isInteger(count) || count < 1 || count > 10000) {
+        throw new Error('Part count must be 1-10000');
+      }
+      req.body.partNumbers = count;
+      return true;
+    }),
   ],
   mediaController.getPresignedUrlsController
 );

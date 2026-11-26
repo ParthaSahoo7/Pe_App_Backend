@@ -12,11 +12,13 @@ const successResponse = (data = {}, message = 'Success', code = 200, meta = null
 };
 
 const errorResponse = (error = {}, code = 500) => {
-  return {
+  const resp = {
     success: false,
     message: error.message || 'Internal Server Error',
     code,
   };
+  if (error.errors) resp.errors = error.errors;
+  return resp;
 };
 
 export { successResponse, errorResponse };

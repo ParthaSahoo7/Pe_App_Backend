@@ -68,11 +68,12 @@ const getPresignedUrlsController = async (req, res) => {
   try {
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
-      log.warn("Validation failed during presigned URLs generation");
+      const errDetails = errors.array().map(e => `${e.path || e.param}: ${e.msg}`).join("; ");
+      log.warn(`Validation failed during presigned URLs generation: ${errDetails} | req.body: ${JSON.stringify(req.body)}`);
       return res.status(400).json(
         errorResponse(
           {
-            message: "Invalid input for generating presigned URLs",
+            message: `Invalid input for generating presigned URLs: ${errDetails}`,
             errors: errors.array(),
           },
           400
