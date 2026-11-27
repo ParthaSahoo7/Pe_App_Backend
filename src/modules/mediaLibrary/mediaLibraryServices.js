@@ -236,7 +236,7 @@ const getWatchingHistory = async (userId) => {
   log.info('Fetching watching history');
 
   const history = await WatchingHistory.find({ userId })
-    .populate({ path: 'mediaId', select: 'title type thumbnailUrl duration', match: publicMedia() })
+    .populate({ path: 'mediaId', select: 'title type thumbnailUrl duration artist artistName', populate: { path: 'artist', select: 'name profilePicture bio' }, match: publicMedia() })
     .sort({ lastWatchedAt: -1 });
 
   return history;
@@ -257,7 +257,7 @@ const addToFavourites = async (userId, mediaId) => {
     { upsert: true, new: true }
   );
 
-  return favourite.populate({ path: 'mediaId', select: 'title type thumbnailUrl', match: publicMedia() });
+  return favourite.populate({ path: 'mediaId', select: 'title type thumbnailUrl artist artistName', populate: { path: 'artist', select: 'name profilePicture bio' }, match: publicMedia() });
 };
 
 const removeFromFavourites = async (userId, mediaId) => {
@@ -277,7 +277,7 @@ const getFavourites = async (userId) => {
   log.info('Fetching favourites');
 
   const favourites = await Favourite.find({ userId })
-    .populate({ path: 'mediaId', select: 'title type thumbnailUrl', match: publicMedia() })
+    .populate({ path: 'mediaId', select: 'title type thumbnailUrl duration artist artistName', populate: { path: 'artist', select: 'name profilePicture bio' }, match: publicMedia() })
     .sort({ createdAt: -1 }).limit(100);
 
   return favourites;

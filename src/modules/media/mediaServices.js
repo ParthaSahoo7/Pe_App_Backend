@@ -246,7 +246,7 @@ const getAllMedia = async (userId, queryParams) => {
 
   const limit = Math.min(100, Math.max(1, Number(queryParams.limit) || 30));
   const page = Math.max(1, Number(queryParams.page) || 1);
-  return await Media.find(query).select('-s3KeyOriginal -downloadS3Key -mediaUrl -uploadId -mediaConvertJobId -reviewNote -reviewedBy').sort({ releaseDate: -1, _id: -1 }).skip((page - 1) * limit).limit(limit).populate('uploadedBy', 'username');
+  return await Media.find(query).select('-s3KeyOriginal -downloadS3Key -mediaUrl -uploadId -mediaConvertJobId -reviewNote -reviewedBy').sort({ releaseDate: -1, _id: -1 }).skip((page - 1) * limit).limit(limit).populate('uploadedBy', 'username').populate('artist', 'name profilePicture bio');
 };
 
 const getAllMediaVariant = async (mediaId) => {
@@ -256,7 +256,7 @@ const getAllMediaVariant = async (mediaId) => {
 
 const getMediaById = async (userId, mediaId) => {
   const media = await Media.findOne({ _id: mediaId, ...publicMedia() })
-    .select('-s3KeyOriginal -downloadS3Key -mediaUrl -uploadId -mediaConvertJobId -reviewNote -reviewedBy').populate('uploadedBy', 'username');
+    .select('-s3KeyOriginal -downloadS3Key -mediaUrl -uploadId -mediaConvertJobId -reviewNote -reviewedBy').populate('uploadedBy', 'username').populate('artist', 'name profilePicture bio');
   if (!media) throw new Error('Media not found');
   const variants = await MediaVariant.find({ mediaId }).select('-streamUrl');
   return { media, variants };
