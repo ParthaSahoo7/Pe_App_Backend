@@ -39,6 +39,7 @@ import Media from '../../models/Media.js';
 import MediaVariant from '../../models/MediaVariant.js';
 import UserAuth from '../../models/UserAuth.js';
 import Artist from '../../models/Artist.js';
+import { parseLyrics } from '../../domain/lyrics.js';
 import { createRequestLogger } from '../../utils/requestLogger.js';
 import dotenv from 'dotenv';
 dotenv.config();
@@ -106,9 +107,17 @@ const getPresignedUrls = async (userId, uploadId, key, partNumbers) => {
   return urls;
 };
 
-const completeUpload = async (userId, { uploadId, key, title, description, type, genres, tags, parts, thumbnailKey, thumbnailUrl, visibility, isPremium, artistId, name }) => {
+const completeUpload = async (userId, { uploadId, key, title, description, type, genres, tags, parts, thumbnailKey, thumbnailUrl, visibility, isPremium, artistId, name, lyricsText, lyricsLanguage }) => {
   const log = createRequestLogger({ userId });
   log.info(`Completing multipart upload for key: ${key}`);
+
+  let parsedLyrics;
+  if (typeof lyricsText === 'string' && lyricsText.trim()) {
+    parsedLyrics = parseLyrics(lyricsText);
+    if (typeof lyricsLanguage === 'string' && lyricsLanguage.trim()) {
+      parsedLyrics.language = lyricsLanguage.trim().slice(0, 60);
+    }
+  }
 
   // Validate that the multipart upload exists
   const listCommand = new ListMultipartUploadsCommand({
@@ -176,6 +185,7 @@ const completeUpload = async (userId, { uploadId, key, title, description, type,
     isPublished: selectedVisibility === 'public' || selectedVisibility === 'unlisted',
     reviewStatus: isApproved ? 'approved' : 'draft',
     ...(isApproved ? { reviewedAt: new Date(), reviewedBy: userId } : {}),
+    ...(parsedLyrics ? { lyrics: parsedLyrics } : {}),
     transcodingStatus: 'processing',
   });
 

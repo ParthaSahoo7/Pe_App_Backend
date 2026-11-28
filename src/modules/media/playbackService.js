@@ -7,6 +7,7 @@ import Media from '../../models/Media.js';
 import { getEntitlements } from '../subscription/entitlementService.js';
 import { mediaAccess } from '../../domain/entitlements.js';
 import { httpError } from '../../utils/security.js';
+import { recordDownloadGrant, recordPlayStart } from '../analytics/eventTracker.js';
 const s3 = new S3Client({ region: process.env.AWS_REGION });
 const cfBase64 = value => Buffer.from(value).toString('base64').replace(/\+/g, '-').replace(/=/g, '_').replace(/\//g, '~');
 export async function createMediaGrant(userId, mediaId, { download = false, quality = 'auto', streamQuality = 'auto' } = {}) {
@@ -63,7 +64,10 @@ export async function createMediaGrant(userId, mediaId, { download = false, qual
   const until = Math.min(Date.now() + 7 * 86400_000, entitlements.validUntil ? Date.parse(entitlements.validUntil) : Infinity,
     media.availableUntil ? new Date(media.availableUntil).getTime() : Infinity);
   const artistName = media.artistName || (media.artist && typeof media.artist === 'object' ? media.artist.name : null) || (media.uploadedBy && typeof media.uploadedBy === 'object' ? media.uploadedBy.username : null) || '';
-  return { mediaId: String(media._id), title: media.title, artist: artistName, artistName, artwork: media.thumbnailUrl, type: media.type,
+  void (download
+    ? recordDownloadGrant({ userId, media, quality: rendition?.quality || quality })
+    : recordPlayStart({ userId, media }));
+  return { mediaId: String(media._id), title: media.title, artist: artistName, artistName, artwork: media.thumbnailUrl, type: media.type, duration: media.duration || 0,
     url, headers, mimeType, streamQuality, streamOptions:options, selectedStreamQuality:selected?.quality, accessExpiresAt, offlineExpiresAt: download ? new Date(until).toISOString() : null,
     bytes: rendition?.bytes||media.downloadBytes, quality: rendition?.quality, qualityLabel: rendition?.label, lyrics: media.lyrics, serverTime: new Date().toISOString() };
 }

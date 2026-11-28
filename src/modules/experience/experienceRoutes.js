@@ -9,6 +9,7 @@ import Product from '../../models/Products.js';
 import Wishlist from '../../models/ProductWishlist.js';
 import Favourite from '../../models/Favourite.js';
 import WatchLater from '../../models/WatchLater.js';
+import MediaReaction from '../../models/MediaReaction.js';
 import Progress from '../../models/PlaybackProgress.js';
 import WatchingHistory from '../../models/WatchingHistory.js';
 import Preferences from '../../models/ExperiencePreferences.js';
@@ -74,9 +75,22 @@ router.delete('/history/:mediaId',action(async(req,res)=>{
  const mediaId=id(req.params.mediaId);await Promise.all([Progress.deleteOne({userId:req.user.userId,mediaId}),WatchingHistory.deleteOne({userId:req.user.userId,mediaId})]);res.json({data:{removed:true}});
 }));
 router.get('/saved/:mediaId',action(async(req,res)=>{
- const query={userId:req.user.userId,mediaId:id(req.params.mediaId)};
- const [favorite,watchLater]=await Promise.all([Favourite.exists(query),WatchLater.exists(query)]);
- res.json({data:{favorite:!!favorite,watchLater:!!watchLater}});
+ const mediaId=id(req.params.mediaId),query={userId:req.user.userId,mediaId};
+ const [favorite,watchLater,reaction,mediaStats]=await Promise.all([
+  Favourite.exists(query),
+  WatchLater.exists(query),
+  MediaReaction.findOne(query).select('value').lean(),
+  Media.findById(mediaId).select('likeCount dislikeCount sharesCount views').lean(),
+ ]);
+ res.json({data:{
+  favorite:!!favorite,
+  watchLater:!!watchLater,
+  reaction:reaction?.value||null,
+  likeCount:mediaStats?.likeCount||0,
+  dislikeCount:mediaStats?.dislikeCount||0,
+  sharesCount:mediaStats?.sharesCount||0,
+  views:mediaStats?.views||0,
+ }});
 }));
 router.get('/wishlist',action(async(req,res)=>{
  const items=await Wishlist.find({userId:req.user.userId}).sort({createdAt:-1}).limit(100).populate({path:'productId',match:{isActive:{$ne:false}},select:productFields}).lean();

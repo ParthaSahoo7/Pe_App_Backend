@@ -70,6 +70,7 @@ router.post(
     check('title', 'Title is required').notEmpty(),
     check('type', 'Media type is required').isIn(['movie', 'music', 'podcast']),
     check('parts', 'Parts must be an array').isArray({ min: 1 }),
+    check('lyricsText', 'Lyrics must be text').optional().isString(),
   ],
   mediaController.completeUploadController
 );

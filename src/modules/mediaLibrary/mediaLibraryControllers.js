@@ -446,6 +446,45 @@ const deleteDownload = async (req, res) => {
   }
 };
 
+const getMediaReaction = async (req, res) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json(errorResponse({ message: 'Invalid media ID', errors: errors.array() }, 400));
+    }
+    const result = await mediaLibraryService.getMediaReaction(req.user.userId, req.params.mediaId);
+    return res.status(200).json(successResponse(result, 'Media reaction retrieved successfully'));
+  } catch (error) {
+    return res.status(400).json(errorResponse({ message: error.message || 'Failed to fetch reaction' }, 400));
+  }
+};
+
+const setMediaReaction = async (req, res) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json(errorResponse({ message: 'Invalid reaction request', errors: errors.array() }, 400));
+    }
+    const result = await mediaLibraryService.setMediaReaction(req.user.userId, req.params.mediaId, req.body.reaction);
+    return res.status(200).json(successResponse(result, 'Media reaction updated successfully'));
+  } catch (error) {
+    return res.status(400).json(errorResponse({ message: error.message || 'Failed to update reaction' }, 400));
+  }
+};
+
+const recordMediaShare = async (req, res) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json(errorResponse({ message: 'Invalid share request', errors: errors.array() }, 400));
+    }
+    const result = await mediaLibraryService.recordMediaShare(req.user.userId, req.body.mediaId, req.body.channel);
+    return res.status(200).json(successResponse(result, 'Share recorded successfully'));
+  } catch (error) {
+    return res.status(400).json(errorResponse({ message: error.message || 'Failed to record share' }, 400));
+  }
+};
+
 export default {
   createPlaylist,
   getUserPlaylists,
@@ -465,4 +504,7 @@ export default {
   initiateDownload,
   getDownloads,
   deleteDownload,
+  getMediaReaction,
+  setMediaReaction,
+  recordMediaShare,
 };

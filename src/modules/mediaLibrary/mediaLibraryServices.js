@@ -10,6 +10,8 @@ import Favourite from '../../models/Favourite.js';
 import WatchLater from '../../models/WatchLater.js';
 import Download from '../../models/Download.js';
 import Media from '../../models/Media.js';
+import MediaReaction from '../../models/MediaReaction.js';
+import { logAnalyticsEvent } from '../analytics/eventTracker.js';
 import MediaVariant from '../../models/MediaVariant.js';
 import { createRequestLogger } from '../../utils/requestLogger.js';
 import UserProfile from '../../models/UserProfile.js';
@@ -257,6 +259,14 @@ const addToFavourites = async (userId, mediaId) => {
     { upsert: true, new: true }
   );
 
+  void logAnalyticsEvent({
+    eventType: 'favourite',
+    userId,
+    mediaId: media._id,
+    artistId: media.artist || undefined,
+    mediaType: media.type,
+  });
+
   return favourite.populate({ path: 'mediaId', select: 'title type thumbnailUrl artist artistName', populate: { path: 'artist', select: 'name profilePicture bio' }, match: publicMedia() });
 };
 
@@ -352,6 +362,98 @@ const deleteDownload = async (userId, downloadId) => {
   log.info(`Download deleted: ${downloadId}`);
 };
 
+const getMediaReaction = async (userId, mediaId) => {
+  const [reaction, media] = await Promise.all([
+    MediaReaction.findOne({ userId, mediaId }).select('value').lean(),
+    Media.findOne({ _id: mediaId, isDeleted: { $ne: true } }).select('likeCount dislikeCount sharesCount').lean(),
+  ]);
+  if (!media) {
+    throw new Error('Media not found');
+  }
+  return {
+    reaction: reaction?.value || null,
+    likeCount: media.likeCount || 0,
+    dislikeCount: media.dislikeCount || 0,
+    sharesCount: media.sharesCount || 0,
+  };
+};
+
+const setMediaReaction = async (userId, mediaId, nextValue) => {
+  const media = await Media.findOne({ _id: mediaId, ...publicMedia() }).select('_id artist type likeCount dislikeCount');
+  if (!media) {
+    throw new Error('Media not found');
+  }
+
+  const normalized = ['like', 'dislike'].includes(nextValue) ? nextValue : null;
+  const existing = await MediaReaction.findOne({ userId, mediaId }).lean();
+  const prevValue = existing?.value || null;
+
+  let likeDelta = 0;
+  let dislikeDelta = 0;
+
+  if (prevValue !== normalized) {
+    if (prevValue === 'like') likeDelta -= 1;
+    if (prevValue === 'dislike') dislikeDelta -= 1;
+    if (normalized === 'like') likeDelta += 1;
+    if (normalized === 'dislike') dislikeDelta += 1;
+
+    if (normalized) {
+      await MediaReaction.findOneAndUpdate(
+        { userId, mediaId },
+        { $set: { value: normalized } },
+        { upsert: true, new: true }
+      );
+      void logAnalyticsEvent({
+        eventType: normalized,
+        userId,
+        mediaId: media._id,
+        artistId: media.artist || undefined,
+        mediaType: media.type,
+      });
+    } else if (existing) {
+      await MediaReaction.deleteOne({ userId, mediaId });
+    }
+  }
+
+  const nextLike = Math.max(0, (media.likeCount || 0) + likeDelta);
+  const nextDislike = Math.max(0, (media.dislikeCount || 0) + dislikeDelta);
+  if (likeDelta !== 0 || dislikeDelta !== 0) {
+    await Media.updateOne(
+      { _id: media._id },
+      { $set: { likeCount: nextLike, dislikeCount: nextDislike } }
+    );
+  }
+
+  return {
+    reaction: normalized,
+    likeCount: nextLike,
+    dislikeCount: nextDislike,
+  };
+};
+
+const recordMediaShare = async (userId, mediaId, channel = 'native') => {
+  const media = await Media.findOneAndUpdate(
+    { _id: mediaId, ...publicMedia() },
+    { $inc: { sharesCount: 1 } },
+    { new: true }
+  ).select('_id artist type sharesCount');
+
+  if (!media) {
+    throw new Error('Media not found');
+  }
+
+  void logAnalyticsEvent({
+    eventType: 'share',
+    userId,
+    mediaId: media._id,
+    artistId: media.artist || undefined,
+    mediaType: media.type,
+    source: typeof channel === 'string' && channel.trim() ? channel.trim().slice(0, 40) : 'native',
+  });
+
+  return { sharesCount: media.sharesCount || 0 };
+};
+
 export default {
   createPlaylist,
   getUserPlaylists,
@@ -371,4 +473,7 @@ export default {
   initiateDownload,
   getDownloads,
   deleteDownload,
+  getMediaReaction,
+  setMediaReaction,
+  recordMediaShare,
 };

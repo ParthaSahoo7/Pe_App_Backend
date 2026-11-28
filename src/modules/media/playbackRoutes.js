@@ -11,6 +11,7 @@ import { getEntitlements } from '../subscription/entitlementService.js';
 import Progress from '../../models/PlaybackProgress.js';
 import { httpError } from '../../utils/security.js';
 import HeroBanner from '../../models/HeroBanner.js';
+import { recordProgressTelemetry } from '../analytics/eventTracker.js';
 const router = express.Router();
 router.use(['/me/entitlements', '/playback-sessions', '/download-grants', '/download-options', '/playback-progress', '/continue-watching'], authorizeUser);
 const action = fn => (req, res, next) => Promise.resolve(fn(req, res)).catch(next);
@@ -27,9 +28,18 @@ router.post('/playback-progress', action(async (req, res) => {
   const { position, duration } = req.body;
   if (!Number.isFinite(position) || !Number.isFinite(duration) || position < 0 || duration <= 0 || position > duration) throw httpError(400, 'Invalid progress.');
   const mediaId=id(req.body.mediaId);
-  if(!await Media.exists({_id:mediaId,...publicMedia()}))throw httpError(404,'Content unavailable.');
-  if((await Preferences.findOne({userId:req.user.userId}).lean())?.saveHistory===false)return res.json({data:{saved:false}});
-  await Progress.findOneAndUpdate({ userId: req.user.userId, mediaId: id(req.body.mediaId) }, { $set: { position, duration } }, { upsert: true, runValidators: true });
+  const media = await Media.findOne({_id:mediaId,...publicMedia()}).select('artist type duration').lean();
+  if(!media)throw httpError(404,'Content unavailable.');
+  const saveHistory = (await Preferences.findOne({userId:req.user.userId}).lean())?.saveHistory !== false;
+  const prevProgress = saveHistory
+    ? await Progress.findOne({ userId: req.user.userId, mediaId }).select('position updatedAt').lean()
+    : null;
+  if (!saveHistory) {
+    void recordProgressTelemetry({ userId: undefined, media, prevProgress: null, position: Math.min(position, 15), duration, saveHistory: false });
+    return res.json({data:{saved:false}});
+  }
+  await Progress.findOneAndUpdate({ userId: req.user.userId, mediaId }, { $set: { position, duration } }, { upsert: true, runValidators: true });
+  void recordProgressTelemetry({ userId: req.user.userId, media, prevProgress, position, duration, saveHistory: true });
   res.json({ data: { saved: true } });
 }));
 router.get('/playback-progress/:mediaId', action(async (req, res) => {

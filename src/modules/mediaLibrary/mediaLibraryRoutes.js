@@ -164,4 +164,29 @@ router.delete(
   mediaLibraryController.deleteDownload
 );
 
+// Like / Dislike & Share Telemetry Routes
+router.get(
+  '/reactions/:mediaId',
+  authorizeUser,
+  [check('mediaId', 'Valid media ID is required').isMongoId()],
+  mediaLibraryController.getMediaReaction
+);
+
+router.put(
+  '/reactions/:mediaId',
+  authorizeUser,
+  [
+    check('mediaId', 'Valid media ID is required').isMongoId(),
+    check('reaction', 'Reaction must be like, dislike, or none').isIn(['like', 'dislike', 'none']),
+  ],
+  mediaLibraryController.setMediaReaction
+);
+
+router.post(
+  '/share',
+  authorizeUser,
+  [check('mediaId', 'Valid media ID is required').isMongoId()],
+  mediaLibraryController.recordMediaShare
+);
+
 export default router;

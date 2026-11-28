@@ -141,6 +141,8 @@ const completeUploadController = async (req, res) => {
       isPremium,
       artistId,
       name,
+      lyricsText,
+      lyricsLanguage,
     } = req.body;
     const userId = req.user.userId;
 
@@ -167,6 +169,8 @@ const completeUploadController = async (req, res) => {
       isPremium,
       artistId,
       name,
+      lyricsText,
+      lyricsLanguage,
     });
 
     return res.status(200).json(
