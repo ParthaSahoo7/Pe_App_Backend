@@ -6,7 +6,21 @@ import UserFollowArtist from '../../models/UserFollowArtist.js';
 import Device from '../../models/PushDevice.js';
 import Delivery from '../../models/PushDelivery.js';
 import ScheduledBroadcast from '../../models/ScheduledBroadcast.js';
-import { queuePush, deliverPushes, distributeInAppBroadcast } from '../push/pushService.js';
+import {
+  queuePush,
+  deliverPushes,
+  distributeInAppBroadcast,
+  resolveAudience,
+  estimateReach,
+} from '../push/pushService.js';
+import {
+  VALID_CATEGORIES,
+  VALID_SEGMENTS,
+  VALID_PLATFORMS,
+  sanitizeHttpUrl,
+  resolveChannelAndCategory,
+  summarizeCampaignRows,
+} from '../push/pushHelpers.js';
 import {publicMedia} from '../../domain/catalog.js';
 import {parseLyrics} from '../../domain/lyrics.js';
 import express from 'express';
@@ -1041,8 +1055,8 @@ router.post('/orders/:id/refund', action(async (req, res) => {
 
   res.json({ data: order, refund: refundData });
 }));
-router.post('/orders/:id/notify',action(async(req,res)=>{const order=await Order.findById(id(req.params.id));if(!order||!['shipped','delivered'].includes(order.status))throw httpError(409,'Order is not shipped or delivered.');res.json({data:await queuePush({eventKey:`order:${order.id}:${order.status}`,category:'orders',title:'Order update',body:'Open MusicApp to view your order status.',data:{type:'orders'},userId:order.user})});}));
-router.post('/media/:id/announce',action(async(req,res)=>{if(process.env.PUSH_ENABLED!=='true')throw httpError(503,'Notifications are awaiting developer setup.');const media=await Media.findOne({_id:id(req.params.id),...publicMedia()});if(!media)throw httpError(409,'Publish an available title first.');res.json({data:await queuePush({artistIds:(await ReleaseArtist.find({media:media._id,isActive:true}).select('_id').lean()).map(x=>x._id),eventKey:`release:${media.id}`,category:'releases',title:'New release',body:'A new title is available in MusicApp.',data:{type:'media',id:media.id}})});}));
+router.post('/orders/:id/notify',action(async(req,res)=>{const order=await Order.findById(id(req.params.id));if(!order||!['shipped','delivered'].includes(order.status))throw httpError(409,'Order is not shipped or delivered.');res.json({data:await queuePush({eventKey:`order:${order.id}:${order.status}`,category:'orders',subtitle:`Order ${order.status.toUpperCase()}`,title:'Order update',body:'Open Music Collision Radio to view your order status.',ctaLabel:'View Order',data:{type:'orders'},userId:order.user})});}));
+router.post('/media/:id/announce',action(async(req,res)=>{if(process.env.PUSH_ENABLED!=='true')throw httpError(503,'Notifications are awaiting developer setup.');const media=await Media.findOne({_id:id(req.params.id),...publicMedia()});if(!media)throw httpError(409,'Publish an available title first.');res.json({data:await queuePush({artistIds:(await ReleaseArtist.find({media:media._id,isActive:true}).select('_id').lean()).map(x=>x._id),eventKey:`release:${media.id}`,category:'releases',subtitle:'New Drop',title:media.title||'New release',body:`${media.title||'A new title'} is now streaming on Music Collision Radio.`,imageUrl:media.thumbnailUrl||'',ctaLabel:'Listen Now',data:{type:'media',id:media.id}})});}));
 router.get('/users',action(async(req,res)=>{
  const users=await User.find({isDeleted:{$ne:true}}).select('username email role isEmailVerified isBan isDeactivated createdAt updatedAt').sort({createdAt:-1}).limit(100).lean();
  res.json({data:users});
@@ -1145,132 +1159,279 @@ router.get('/audit', action(async (req, res) => {
   });
 }));
 router.get('/push-stats', action(async (req, res) => {
-  const [deviceCount, queuedCount, deliveredCount, failedCount, scheduledCount] = await Promise.all([
-    Device.countDocuments({ expiresAt: { $gt: new Date() } }),
-    Delivery.countDocuments({ status: 'queued' }),
-    Delivery.countDocuments({ status: { $in: ['delivered', 'receipt'] } }),
-    Delivery.countDocuments({ status: 'failed' }),
-    ScheduledBroadcast.countDocuments({ status: 'scheduled' }),
-  ]);
+  const now = new Date();
+  const [deviceCount, androidCount, iosCount, queuedCount, deliveredCount, failedCount, scheduledCount, openedAgg] =
+    await Promise.all([
+      Device.countDocuments({ expiresAt: { $gt: now } }),
+      Device.countDocuments({ expiresAt: { $gt: now }, platform: 'android' }),
+      Device.countDocuments({ expiresAt: { $gt: now }, platform: 'ios' }),
+      Delivery.countDocuments({ status: 'queued' }),
+      Delivery.countDocuments({ status: { $in: ['delivered', 'receipt'] } }),
+      Delivery.countDocuments({ status: 'failed' }),
+      ScheduledBroadcast.countDocuments({ status: 'scheduled' }),
+      ScheduledBroadcast.aggregate([{ $group: { _id: null, openedCount: { $sum: '$openedCount' } } }]),
+    ]);
+  const openedCount = openedAgg[0]?.openedCount || 0;
+  const openRate =
+    deliveredCount > 0 ? Math.min(100, Number(((openedCount / deliveredCount) * 100).toFixed(1))) : 0;
+
   res.json({
     data: {
       deviceCount,
+      androidCount,
+      iosCount,
       queuedCount: queuedCount + scheduledCount,
       deliveredCount,
       failedCount,
       scheduledCount,
+      openedCount,
+      openRate,
       configured: process.env.PUSH_ENABLED === 'true',
     },
   });
 }));
 
+router.post('/push/estimate', action(async (req, res) => {
+  const { segment = 'all', artistId, platform = 'all', testEmail = '' } = req.body || {};
+  const artistIds = artistId && mongoose.isValidObjectId(artistId) ? [id(artistId)] : undefined;
+  const reach = await estimateReach({
+    segment: VALID_SEGMENTS.includes(segment) ? segment : 'all',
+    artistIds,
+    platform: VALID_PLATFORMS.includes(platform) ? platform : 'all',
+    testEmail,
+    fallbackUserId: req.user.userId,
+  });
+  res.json({ data: reach });
+}));
+
 router.get('/broadcasts', action(async (req, res) => {
-  const [scheduled, deliveries] = await Promise.all([
-    ScheduledBroadcast.find({ status: 'scheduled' }).sort({ scheduledAt: 1 }).limit(20).lean(),
-    Delivery.find().sort({ createdAt: -1 }).limit(50).lean(),
+  const [campaigns, deliveryAggs] = await Promise.all([
+    ScheduledBroadcast.find().sort({ createdAt: -1 }).limit(50).lean(),
+    Delivery.aggregate([
+      {
+        $group: {
+          _id: '$eventKey',
+          totalCount: { $sum: 1 },
+          queuedCount: { $sum: { $cond: [{ $eq: ['$status', 'queued'] }, 1, 0] } },
+          processingCount: { $sum: { $cond: [{ $eq: ['$status', 'processing'] }, 1, 0] } },
+          deliveredCount: { $sum: { $cond: [{ $in: ['$status', ['delivered', 'receipt']] }, 1, 0] } },
+          failedCount: { $sum: { $cond: [{ $eq: ['$status', 'failed'] }, 1, 0] } },
+          openedDeliveries: { $sum: { $cond: [{ $ifNull: ['$openedAt', false] }, 1, 0] } },
+          sampleTitle: { $first: '$title' },
+          sampleSubtitle: { $first: '$subtitle' },
+          sampleBody: { $first: '$body' },
+          sampleImageUrl: { $first: '$imageUrl' },
+          sampleCategory: { $first: '$category' },
+          latestAt: { $max: '$createdAt' },
+        },
+      },
+      { $sort: { latestAt: -1 } },
+      { $limit: 80 },
+    ]),
   ]);
-  const merged = [
-    ...scheduled.map((s) => ({ ...s, status: 'scheduled', isCampaignSchedule: true })),
-    ...deliveries,
-  ].sort((a, b) => new Date(b.createdAt || b.scheduledAt) - new Date(a.createdAt || a.scheduledAt));
-  res.json({ data: merged });
+
+  res.json({ data: summarizeCampaignRows(campaigns, deliveryAggs) });
 }));
 
 router.post('/broadcast', action(async (req, res) => {
-  const { title, body, category = 'broadcast', artistId, data, scheduledAt } = req.body;
+  const {
+    title,
+    subtitle = '',
+    body,
+    imageUrl = '',
+    ctaLabel = '',
+    category = 'broadcast',
+    segment,
+    targetAudience,
+    artistId,
+    platform = 'all',
+    testEmail = '',
+    data,
+    scheduledAt,
+    isTest = false,
+  } = req.body;
+
   if (!title || typeof title !== 'string' || !title.trim()) throw httpError(400, 'Title is required.');
   if (!body || typeof body !== 'string' || !body.trim()) throw httpError(400, 'Body message is required.');
 
-  const pushCategory = ['broadcast', 'orders', 'releases'].includes(category) ? category : 'broadcast';
+  const pushCategory = VALID_CATEGORIES.includes(category) ? category : 'broadcast';
+  const cleanSubtitle = typeof subtitle === 'string' ? subtitle.trim().slice(0, 80) : '';
+  const cleanImageUrl = sanitizeHttpUrl(imageUrl || data?.imageUrl || '');
+  const cleanCtaLabel = typeof ctaLabel === 'string' ? ctaLabel.trim().slice(0, 40) : '';
+  const targetArtistIds = artistId && mongoose.isValidObjectId(artistId) ? [id(artistId)] : undefined;
+
+  let resolvedSegment = VALID_SEGMENTS.includes(segment)
+    ? segment
+    : targetAudience === 'artist_followers'
+    ? 'artist_followers'
+    : 'all';
+  if (isTest) {
+    resolvedSegment = 'test_user';
+  }
+  const safePlatform = VALID_PLATFORMS.includes(platform) ? platform : 'all';
+
+  if (resolvedSegment === 'artist_followers' && !targetArtistIds) {
+    throw httpError(400, 'Select an artist for artist follower broadcasts.');
+  }
+
+  const eventKey = `${isTest ? 'test' : 'broadcast'}:${Date.now()}`;
   const payloadData = {
     type: 'broadcast',
     ...(data && typeof data === 'object' ? data : {}),
+    eventKey,
+    ...(cleanImageUrl ? { imageUrl: cleanImageUrl } : {}),
+    ...(cleanCtaLabel ? { ctaLabel: cleanCtaLabel } : {}),
   };
-  const targetArtistIds = artistId && mongoose.isValidObjectId(artistId) ? [id(artistId)] : undefined;
-  const isScheduled = scheduledAt && !isNaN(Date.parse(scheduledAt)) && new Date(scheduledAt) > new Date();
-  const eventKey = `broadcast:${Date.now()}`;
-  let queued = 0;
+
+  const { channelId, categoryId } = resolveChannelAndCategory(pushCategory, payloadData);
+  const isScheduled =
+    !isTest && scheduledAt && !isNaN(Date.parse(scheduledAt)) && new Date(scheduledAt) > new Date();
+
+  const { targetUserIds } = await resolveAudience({
+    segment: resolvedSegment,
+    artistIds: targetArtistIds,
+    platform: safePlatform,
+    testEmail,
+    fallbackUserId: req.user.userId,
+  });
 
   if (isScheduled) {
     const scheduledDate = new Date(scheduledAt);
+    const reach = await estimateReach({
+      segment: resolvedSegment,
+      artistIds: targetArtistIds,
+      platform: safePlatform,
+      testEmail,
+      fallbackUserId: req.user.userId,
+    });
     await ScheduledBroadcast.create({
       eventKey,
       category: pushCategory,
+      segment: resolvedSegment,
+      platform: safePlatform,
+      channelId,
+      categoryId,
       title: title.trim(),
+      subtitle: cleanSubtitle,
       body: body.trim(),
+      imageUrl: cleanImageUrl,
+      ctaLabel: cleanCtaLabel,
       data: { ...payloadData, scheduledAt: scheduledDate.toISOString() },
       ...(targetArtistIds ? { artistIds: targetArtistIds } : {}),
+      testEmail: typeof testEmail === 'string' ? testEmail.trim() : '',
+      isTest: false,
+      targetedCount: reach.deviceCount,
       scheduledAt: scheduledDate,
       createdBy: req.user.userId,
     });
-    queued = await Device.countDocuments({ expiresAt: { $gt: new Date() } });
-    await audited(req, 'push.schedule', eventKey, ['title', 'body', 'scheduledAt'], async () => {});
+    await audited(req, 'push.schedule', eventKey, ['title', 'body', 'scheduledAt', 'segment'], async () => {});
     return res.json({
       data: {
         success: true,
         eventKey,
-        queued,
+        queued: reach.deviceCount,
         scheduled: true,
         scheduledAt: scheduledDate,
-        message: `Broadcast scheduled for ${scheduledDate.toLocaleString()} (${queued} active device(s) currently registered).`,
+        message: `Broadcast scheduled for ${scheduledDate.toLocaleString()} (est. ${reach.deviceCount} device(s)).`,
       },
     });
   }
 
+  let queued = 0;
   if (process.env.PUSH_ENABLED === 'true') {
     const queueResult = await queuePush({
       eventKey,
       category: pushCategory,
       title: title.trim(),
+      subtitle: cleanSubtitle,
       body: body.trim(),
+      imageUrl: cleanImageUrl,
+      ctaLabel: cleanCtaLabel,
       data: payloadData,
-      ...(targetArtistIds ? { artistIds: targetArtistIds } : {}),
+      userIds: targetUserIds || undefined,
+      artistIds: targetArtistIds,
+      platform: safePlatform,
+      channelId,
+      categoryId,
     });
     queued = queueResult.queued;
     void deliverPushes().catch(() => {});
-  } else {
-    queued = await Device.countDocuments({ expiresAt: { $gt: new Date() } });
-    await Delivery.create({
-      eventKey,
-      category: pushCategory,
-      title: title.trim(),
-      body: body.trim(),
-      data: payloadData,
-      status: 'delivered',
-      expiresAt: new Date(Date.now() + 86400000 * 7),
-      ...(targetArtistIds ? { audienceArtistIds: targetArtistIds } : {}),
-    }).catch(() => {});
   }
+
+  await ScheduledBroadcast.create({
+    eventKey,
+    category: pushCategory,
+    segment: resolvedSegment,
+    platform: safePlatform,
+    channelId,
+    categoryId,
+    title: title.trim(),
+    subtitle: cleanSubtitle,
+    body: body.trim(),
+    imageUrl: cleanImageUrl,
+    ctaLabel: cleanCtaLabel,
+    data: payloadData,
+    ...(targetArtistIds ? { artistIds: targetArtistIds } : {}),
+    testEmail: typeof testEmail === 'string' ? testEmail.trim() : '',
+    isTest: Boolean(isTest),
+    status: 'dispatched',
+    scheduledAt: new Date(),
+    dispatchedAt: new Date(),
+    targetedCount: queued,
+    queuedCount: queued,
+    createdBy: req.user.userId,
+  });
 
   await distributeInAppBroadcast({
     title: title.trim(),
+    subtitle: cleanSubtitle,
     body: body.trim(),
+    imageUrl: cleanImageUrl,
+    ctaLabel: cleanCtaLabel,
     category: pushCategory,
     data: payloadData,
+    eventKey,
+    targetUserIds,
   });
 
-  await audited(req, 'push.broadcast', eventKey, ['title', 'body', 'category'], async () => {});
+  await audited(req, 'push.broadcast', eventKey, ['title', 'body', 'category', 'segment'], async () => {});
   res.json({
     data: {
       success: true,
       eventKey,
       queued,
+      isTest: Boolean(isTest),
       configured: process.env.PUSH_ENABLED === 'true',
-      message:
-        process.env.PUSH_ENABLED === 'true'
-          ? `Broadcast queued and dispatching to ${queued} registered device(s).`
-          : `Broadcast recorded (Push is awaiting developer setup in environment).`,
+      message: isTest
+        ? `Test broadcast queued for ${queued} matching device(s).`
+        : process.env.PUSH_ENABLED === 'true'
+        ? `Broadcast queued and dispatching to ${queued} registered device(s).`
+        : `Broadcast recorded (Push is awaiting developer setup in environment).`,
     },
   });
 }));
 
 router.delete('/broadcasts/:id', action(async (req, res) => {
-  const deliveryId = id(req.params.id);
-  const scheduled = await ScheduledBroadcast.findByIdAndDelete(deliveryId);
-  const delivery = scheduled || (await Delivery.findByIdAndDelete(deliveryId));
-  if (!delivery) throw httpError(404, 'Broadcast delivery not found.');
-  await audited(req, 'push.cancel', deliveryId, ['status'], async () => delivery);
-  res.json({ data: { cancelled: true, deliveryId } });
+  const rawId = req.params.id;
+  if (mongoose.isValidObjectId(rawId)) {
+    const objId = id(rawId);
+    const campaign = await ScheduledBroadcast.findByIdAndDelete(objId);
+    if (campaign) {
+      await Delivery.deleteMany({ eventKey: campaign.eventKey, status: 'queued' });
+      await audited(req, 'push.cancel', objId, ['status'], async () => campaign);
+      return res.json({ data: { cancelled: true, deliveryId: objId } });
+    }
+    const delivery = await Delivery.findByIdAndDelete(objId);
+    if (!delivery) throw httpError(404, 'Broadcast delivery not found.');
+    await audited(req, 'push.cancel', objId, ['status'], async () => delivery);
+    return res.json({ data: { cancelled: true, deliveryId: objId } });
+  }
+
+  // Support cancelling legacy delivery-only eventKeys
+  const deleted = await Delivery.deleteMany({ eventKey: String(rawId), status: 'queued' });
+  if (deleted.deletedCount === 0) throw httpError(404, 'Broadcast campaign not found.');
+  await audited(req, 'push.cancel', rawId, ['status'], async () => ({ eventKey: rawId }));
+  res.json({ data: { cancelled: true, deliveryId: rawId } });
 }));
 
 router.post('/hero-banners/image-presigned', action(async (req, res) => {

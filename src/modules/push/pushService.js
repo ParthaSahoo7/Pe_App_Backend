@@ -5,6 +5,15 @@ import Preferences from '../../models/ExperiencePreferences.js';
 import ScheduledBroadcast from '../../models/ScheduledBroadcast.js';
 import Notification from '../../models/Notification.js';
 import User from '../../models/UserAuth.js';
+import UserSubscription from '../../models/UserSubscription.js';
+import PlaybackProgress from '../../models/PlaybackProgress.js';
+import {
+  VALID_SEGMENTS,
+  VALID_PLATFORMS,
+  sanitizeHttpUrl,
+  resolveChannelAndCategory,
+  buildExpoPushMessage,
+} from './pushHelpers.js';
 
 const preference = (category) => {
   if (category === 'orders') return 'orderNotifications';
@@ -12,35 +21,187 @@ const preference = (category) => {
   return 'releaseNotifications';
 };
 
-export async function distributeInAppBroadcast({ title, body, category, data }) {
-  try {
-    const activeUsers = await User.find({ isDeleted: { $ne: true }, isDeactivated: { $ne: true } })
-      .select('_id')
-      .limit(2000)
-      .lean();
-    if (activeUsers.length > 0) {
-      const link = data?.path || data?.link || '';
-      const notifs = activeUsers.map((u) => ({
-        userId: u._id,
-        title: title.trim(),
-        message: body.trim(),
-        type: category === 'orders' ? 'order' : category === 'broadcast' ? 'system' : 'release',
-        link,
-      }));
-      await Notification.insertMany(notifs, { ordered: false }).catch(() => {});
+/**
+ * Resolve matching user IDs and active push devices for an audience segment and platform filter.
+ * Returns { targetUserIds: ObjectId[] | null, devicesQuery: Object } where null targetUserIds means unrestricted active users.
+ */
+export async function resolveAudience({
+  segment = 'all',
+  artistIds,
+  platform = 'all',
+  testEmail = '',
+  fallbackUserId = null,
+} = {}) {
+  const safeSegment = VALID_SEGMENTS.includes(segment) ? segment : 'all';
+  const safePlatform = VALID_PLATFORMS.includes(platform) ? platform : 'all';
+  const deviceQuery = { expiresAt: { $gt: new Date() } };
+  if (safePlatform !== 'all') {
+    deviceQuery.platform = safePlatform;
+  }
+
+  let targetUserIds = null;
+
+  if (safeSegment === 'test_user') {
+    const email = typeof testEmail === 'string' ? testEmail.trim().toLowerCase() : '';
+    if (email) {
+      const user = await User.findOne({ email, isDeleted: { $ne: true } }).select('_id').lean();
+      targetUserIds = user ? [user._id] : [];
+    } else if (fallbackUserId) {
+      targetUserIds = [fallbackUserId];
+    } else {
+      targetUserIds = [];
     }
+  } else if (safeSegment === 'artist_followers' && Array.isArray(artistIds) && artistIds.length > 0) {
+    targetUserIds = await Follow.distinct('userId', {
+      artistId: { $in: artistIds },
+      isActive: true,
+    });
+  } else if (safeSegment === 'subscribers') {
+    targetUserIds = await UserSubscription.distinct('userId', {
+      status: { $in: ['active', 'grace'] },
+    });
+  } else if (safeSegment === 'free_users') {
+    const activeSubIds = await UserSubscription.distinct('userId', {
+      status: { $in: ['active', 'grace'] },
+    });
+    const freeUsers = await User.find({
+      isDeleted: { $ne: true },
+      isDeactivated: { $ne: true },
+      ...(activeSubIds.length ? { _id: { $nin: activeSubIds } } : {}),
+    })
+      .select('_id')
+      .limit(5000)
+      .lean();
+    targetUserIds = freeUsers.map((u) => u._id);
+  } else if (safeSegment === 'recently_active') {
+    const cutoff = new Date(Date.now() - 14 * 86400000);
+    targetUserIds = await PlaybackProgress.distinct('userId', { updatedAt: { $gte: cutoff } });
+  } else if (safeSegment === 'dormant') {
+    const cutoff = new Date(Date.now() - 14 * 86400000);
+    const activeIds = await PlaybackProgress.distinct('userId', { updatedAt: { $gte: cutoff } });
+    const dormantUsers = await User.find({
+      isDeleted: { $ne: true },
+      isDeactivated: { $ne: true },
+      createdAt: { $lte: cutoff },
+      ...(activeIds.length ? { _id: { $nin: activeIds } } : {}),
+    })
+      .select('_id')
+      .limit(5000)
+      .lean();
+    targetUserIds = dormantUsers.map((u) => u._id);
+  }
+
+  if (Array.isArray(targetUserIds)) {
+    deviceQuery.userId = { $in: targetUserIds };
+  }
+
+  return { targetUserIds, deviceQuery, segment: safeSegment, platform: safePlatform };
+}
+
+export async function estimateReach(options = {}) {
+  const { targetUserIds, deviceQuery } = await resolveAudience(options);
+  const [deviceCount, distinctDeviceUsers] = await Promise.all([
+    Device.countDocuments(deviceQuery),
+    Device.distinct('userId', deviceQuery),
+  ]);
+  const userCount = Array.isArray(targetUserIds)
+    ? targetUserIds.length
+    : await User.countDocuments({ isDeleted: { $ne: true }, isDeactivated: { $ne: true } });
+
+  return {
+    deviceCount,
+    registeredUsers: distinctDeviceUsers.length,
+    userCount,
+  };
+}
+
+export async function distributeInAppBroadcast({
+  title,
+  subtitle = '',
+  body,
+  imageUrl = '',
+  ctaLabel = '',
+  category = 'broadcast',
+  data = {},
+  eventKey = '',
+  targetUserIds = null,
+}) {
+  try {
+    let recipientIds = targetUserIds;
+    if (!Array.isArray(recipientIds)) {
+      const activeUsers = await User.find({ isDeleted: { $ne: true }, isDeactivated: { $ne: true } })
+        .select('_id')
+        .limit(3000)
+        .lean();
+      recipientIds = activeUsers.map((u) => u._id);
+    }
+
+    if (recipientIds.length === 0) return 0;
+
+    const cleanImage = sanitizeHttpUrl(imageUrl || data?.imageUrl || '');
+    const link = data?.path || (data?.type === 'media' && data?.id ? `/media/${data.id}` : '') || '';
+    const notifType = category === 'orders' ? 'order' : category === 'releases' ? 'release' : 'promotion';
+
+    const notifs = recipientIds.map((uid) => ({
+      userId: uid,
+      title: title.trim(),
+      message: body.trim(),
+      type: notifType,
+      link,
+      imageUrl: cleanImage,
+      metadata: {
+        ...(subtitle?.trim() ? { subtitle: subtitle.trim() } : {}),
+        ...(ctaLabel?.trim() ? { ctaLabel: ctaLabel.trim() } : {}),
+        ...(eventKey ? { eventKey } : {}),
+        category,
+      },
+    }));
+
+    await Notification.insertMany(notifs, { ordered: false }).catch(() => {});
+    return notifs.length;
   } catch {
-    // Non-fatal in-app inbox distribution error
+    return 0;
   }
 }
 
-export async function queuePush({ eventKey, category, title, body, data, userId, artistIds }) {
+export async function queuePush({
+  eventKey,
+  category,
+  title,
+  subtitle = '',
+  body,
+  imageUrl = '',
+  ctaLabel = '',
+  data,
+  userId,
+  userIds,
+  artistIds,
+  platform = 'all',
+  channelId = '',
+  categoryId = '',
+}) {
   if (process.env.PUSH_ENABLED !== 'true') return { queued: 0 };
+
+  const deviceFilter = { expiresAt: { $gt: new Date() } };
+  if (userId) deviceFilter.userId = userId;
+  else if (Array.isArray(userIds)) deviceFilter.userId = { $in: userIds };
+  if (platform && platform !== 'all') deviceFilter.platform = platform;
+
+  const cleanImage = sanitizeHttpUrl(imageUrl || data?.imageUrl || '');
+  const resolved = resolveChannelAndCategory(category, data, channelId);
   let queued = 0;
-  for await (const device of Device.find({ ...(userId ? { userId } : {}), expiresAt: { $gt: new Date() } }).cursor()) {
-    if (artistIds && !(await Follow.exists({ userId: device.userId, artistId: { $in: artistIds }, isActive: true }))) continue;
+
+  for await (const device of Device.find(deviceFilter).cursor()) {
+    if (
+      !Array.isArray(userIds) &&
+      artistIds?.length &&
+      !(await Follow.exists({ userId: device.userId, artistId: { $in: artistIds }, isActive: true }))
+    ) {
+      continue;
+    }
     const prefKey = preference(category);
     if (prefKey && !(await Preferences.exists({ userId: device.userId, [prefKey]: true }))) continue;
+
     const result = await Delivery.updateOne(
       { eventKey, token: device.token },
       {
@@ -48,13 +209,18 @@ export async function queuePush({ eventKey, category, title, body, data, userId,
           userId: device.userId,
           category,
           title,
+          subtitle: subtitle?.trim() || '',
           body,
+          imageUrl: cleanImage,
+          ctaLabel: ctaLabel?.trim() || '',
+          channelId: resolved.channelId,
+          categoryId: categoryId || resolved.categoryId,
           data,
           ...(artistIds ? { audienceArtistIds: artistIds } : {}),
           status: 'queued',
           attempts: 0,
           nextAttempt: new Date(),
-          expiresAt: new Date(Date.now() + 86400000),
+          expiresAt: new Date(Date.now() + 86400000 * 7),
         },
       },
       { upsert: true }
@@ -74,20 +240,46 @@ export async function processDueScheduledBroadcasts() {
       { sort: { scheduledAt: 1 }, new: true }
     );
     if (!campaign) break;
+
+    const { targetUserIds, platform } = await resolveAudience({
+      segment: campaign.segment || (campaign.artistIds?.length ? 'artist_followers' : 'all'),
+      artistIds: campaign.artistIds,
+      platform: campaign.platform || 'all',
+      testEmail: campaign.testEmail || '',
+      fallbackUserId: campaign.createdBy,
+    });
+
     const result = await queuePush({
       eventKey: campaign.eventKey,
       category: campaign.category,
       title: campaign.title,
+      subtitle: campaign.subtitle || '',
       body: campaign.body,
+      imageUrl: campaign.imageUrl || '',
+      ctaLabel: campaign.ctaLabel || '',
       data: campaign.data || { type: 'broadcast' },
-      ...(campaign.artistIds?.length ? { artistIds: campaign.artistIds } : {}),
+      userIds: targetUserIds || undefined,
+      artistIds: campaign.artistIds,
+      platform,
+      channelId: campaign.channelId,
+      categoryId: campaign.categoryId,
     });
-    await ScheduledBroadcast.updateOne({ _id: campaign._id }, { $set: { queuedCount: result.queued } });
+
+    await ScheduledBroadcast.updateOne(
+      { _id: campaign._id },
+      { $set: { queuedCount: result.queued, targetedCount: result.queued } }
+    );
+
     await distributeInAppBroadcast({
       title: campaign.title,
+      subtitle: campaign.subtitle || '',
       body: campaign.body,
+      imageUrl: campaign.imageUrl || '',
+      ctaLabel: campaign.ctaLabel || '',
       category: campaign.category,
       data: campaign.data,
+      eventKey: campaign.eventKey,
+      targetUserIds,
     });
     dispatched++;
   }
@@ -137,7 +329,8 @@ export async function deliverPushes() {
       if (job.status === 'receipt') {
         receipt = (await expo('getReceipts', { ids: [job.ticketId] }))[job.ticketId];
       } else {
-        const sent = await expo('send', [{ to: job.token, title: job.title, body: job.body, data: job.data, sound: 'default', channelId: 'updates' }]);
+        const message = buildExpoPushMessage(job);
+        const sent = await expo('send', [message]);
         receipt = sent[0];
       }
 
