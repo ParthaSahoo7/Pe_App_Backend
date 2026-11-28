@@ -5,7 +5,8 @@ import ReleaseArtist from '../../models/Artist.js';
 import UserFollowArtist from '../../models/UserFollowArtist.js';
 import Device from '../../models/PushDevice.js';
 import Delivery from '../../models/PushDelivery.js';
-import {queuePush} from '../push/pushService.js';
+import ScheduledBroadcast from '../../models/ScheduledBroadcast.js';
+import { queuePush, deliverPushes, distributeInAppBroadcast } from '../push/pushService.js';
 import {publicMedia} from '../../domain/catalog.js';
 import {parseLyrics} from '../../domain/lyrics.js';
 import express from 'express';
@@ -1143,41 +1144,64 @@ router.get('/audit', action(async (req, res) => {
     },
   });
 }));
-router.get('/push-stats',action(async(req,res)=>{
- const [deviceCount,queuedCount,deliveredCount,failedCount]=await Promise.all([
-  Device.countDocuments({expiresAt:{$gt:new Date()}}),
-  Delivery.countDocuments({status:'queued'}),
-  Delivery.countDocuments({status:{$in:['delivered','receipt']}}),
-  Delivery.countDocuments({status:'failed'}),
- ]);
- res.json({data:{deviceCount,queuedCount,deliveredCount,failedCount,configured:process.env.PUSH_ENABLED==='true'}});
+router.get('/push-stats', action(async (req, res) => {
+  const [deviceCount, queuedCount, deliveredCount, failedCount, scheduledCount] = await Promise.all([
+    Device.countDocuments({ expiresAt: { $gt: new Date() } }),
+    Delivery.countDocuments({ status: 'queued' }),
+    Delivery.countDocuments({ status: { $in: ['delivered', 'receipt'] } }),
+    Delivery.countDocuments({ status: 'failed' }),
+    ScheduledBroadcast.countDocuments({ status: 'scheduled' }),
+  ]);
+  res.json({
+    data: {
+      deviceCount,
+      queuedCount: queuedCount + scheduledCount,
+      deliveredCount,
+      failedCount,
+      scheduledCount,
+      configured: process.env.PUSH_ENABLED === 'true',
+    },
+  });
 }));
-router.get('/broadcasts',action(async(req,res)=>{
- const deliveries=await Delivery.find().sort({createdAt:-1}).limit(50).lean();
- res.json({data:deliveries});
+
+router.get('/broadcasts', action(async (req, res) => {
+  const [scheduled, deliveries] = await Promise.all([
+    ScheduledBroadcast.find({ status: 'scheduled' }).sort({ scheduledAt: 1 }).limit(20).lean(),
+    Delivery.find().sort({ createdAt: -1 }).limit(50).lean(),
+  ]);
+  const merged = [
+    ...scheduled.map((s) => ({ ...s, status: 'scheduled', isCampaignSchedule: true })),
+    ...deliveries,
+  ].sort((a, b) => new Date(b.createdAt || b.scheduledAt) - new Date(a.createdAt || a.scheduledAt));
+  res.json({ data: merged });
 }));
+
 router.post('/broadcast', action(async (req, res) => {
-  const { title, body, category = 'releases', artistId, data, scheduledAt } = req.body;
+  const { title, body, category = 'broadcast', artistId, data, scheduledAt } = req.body;
   if (!title || typeof title !== 'string' || !title.trim()) throw httpError(400, 'Title is required.');
   if (!body || typeof body !== 'string' || !body.trim()) throw httpError(400, 'Body message is required.');
 
+  const pushCategory = ['broadcast', 'orders', 'releases'].includes(category) ? category : 'broadcast';
+  const payloadData = {
+    type: 'broadcast',
+    ...(data && typeof data === 'object' ? data : {}),
+  };
+  const targetArtistIds = artistId && mongoose.isValidObjectId(artistId) ? [id(artistId)] : undefined;
   const isScheduled = scheduledAt && !isNaN(Date.parse(scheduledAt)) && new Date(scheduledAt) > new Date();
   const eventKey = `broadcast:${Date.now()}`;
   let queued = 0;
 
   if (isScheduled) {
     const scheduledDate = new Date(scheduledAt);
-    const expiresAt = new Date(scheduledDate.getTime() + 86400000 * 7);
-    await Delivery.create({
+    await ScheduledBroadcast.create({
       eventKey,
-      category: ['orders', 'releases'].includes(category) ? category : 'releases',
+      category: pushCategory,
       title: title.trim(),
       body: body.trim(),
-      data: { ...(data || { type: 'broadcast' }), scheduledAt: scheduledDate.toISOString() },
-      status: 'queued',
-      nextAttempt: scheduledDate,
-      expiresAt,
-      ...(artistId && mongoose.isValidObjectId(artistId) ? { audienceArtistIds: [id(artistId)] } : {}),
+      data: { ...payloadData, scheduledAt: scheduledDate.toISOString() },
+      ...(targetArtistIds ? { artistIds: targetArtistIds } : {}),
+      scheduledAt: scheduledDate,
+      createdBy: req.user.userId,
     });
     queued = await Device.countDocuments({ expiresAt: { $gt: new Date() } });
     await audited(req, 'push.schedule', eventKey, ['title', 'body', 'scheduledAt'], async () => {});
@@ -1188,56 +1212,42 @@ router.post('/broadcast', action(async (req, res) => {
         queued,
         scheduled: true,
         scheduledAt: scheduledDate,
-        message: `Broadcast scheduled for ${scheduledDate.toLocaleString()} targeting ${queued} device(s).`,
+        message: `Broadcast scheduled for ${scheduledDate.toLocaleString()} (${queued} active device(s) currently registered).`,
       },
     });
   }
 
   if (process.env.PUSH_ENABLED === 'true') {
-    const pushCategory = ['orders', 'releases'].includes(category) ? category : 'releases';
     const queueResult = await queuePush({
       eventKey,
       category: pushCategory,
       title: title.trim(),
       body: body.trim(),
-      data: data || { type: 'broadcast' },
-      ...(artistId ? { artistIds: [id(artistId)] } : {})
+      data: payloadData,
+      ...(targetArtistIds ? { artistIds: targetArtistIds } : {}),
     });
     queued = queueResult.queued;
+    void deliverPushes().catch(() => {});
   } else {
     queued = await Device.countDocuments({ expiresAt: { $gt: new Date() } });
-    // Keep record in Delivery for admin history even when push is in dev simulation mode
     await Delivery.create({
       eventKey,
-      category: ['orders', 'releases'].includes(category) ? category : 'releases',
+      category: pushCategory,
       title: title.trim(),
       body: body.trim(),
-      data: data || { type: 'broadcast' },
+      data: payloadData,
       status: 'delivered',
       expiresAt: new Date(Date.now() + 86400000 * 7),
-      ...(artistId && mongoose.isValidObjectId(artistId) ? { audienceArtistIds: [id(artistId)] } : {}),
+      ...(targetArtistIds ? { audienceArtistIds: targetArtistIds } : {}),
     }).catch(() => {});
   }
 
-  // Also distribute in-app notification to active users
-  try {
-    const activeUsers = await User.find({ isDeleted: { $ne: true }, isDeactivated: { $ne: true } })
-      .select('_id')
-      .limit(1000)
-      .lean();
-    if (activeUsers.length > 0) {
-      const notifs = activeUsers.map((u) => ({
-        userId: u._id,
-        title: title.trim(),
-        message: body.trim(),
-        type: category === 'orders' ? 'order' : 'release',
-        link: data?.link || '',
-      }));
-      await Notification.insertMany(notifs, { ordered: false }).catch(() => {});
-    }
-  } catch (err) {
-    // Non-fatal broadcast notification error
-  }
+  await distributeInAppBroadcast({
+    title: title.trim(),
+    body: body.trim(),
+    category: pushCategory,
+    data: payloadData,
+  });
 
   await audited(req, 'push.broadcast', eventKey, ['title', 'body', 'category'], async () => {});
   res.json({
@@ -1246,16 +1256,18 @@ router.post('/broadcast', action(async (req, res) => {
       eventKey,
       queued,
       configured: process.env.PUSH_ENABLED === 'true',
-      message: process.env.PUSH_ENABLED === 'true'
-        ? `Broadcast queued for ${queued} devices.`
-        : `Broadcast recorded (Push is awaiting developer setup in environment).`
-    }
+      message:
+        process.env.PUSH_ENABLED === 'true'
+          ? `Broadcast queued and dispatching to ${queued} registered device(s).`
+          : `Broadcast recorded (Push is awaiting developer setup in environment).`,
+    },
   });
 }));
 
 router.delete('/broadcasts/:id', action(async (req, res) => {
   const deliveryId = id(req.params.id);
-  const delivery = await Delivery.findByIdAndDelete(deliveryId);
+  const scheduled = await ScheduledBroadcast.findByIdAndDelete(deliveryId);
+  const delivery = scheduled || (await Delivery.findByIdAndDelete(deliveryId));
   if (!delivery) throw httpError(404, 'Broadcast delivery not found.');
   await audited(req, 'push.cancel', deliveryId, ['status'], async () => delivery);
   res.json({ data: { cancelled: true, deliveryId } });

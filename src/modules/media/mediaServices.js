@@ -41,6 +41,7 @@ import UserAuth from '../../models/UserAuth.js';
 import Artist from '../../models/Artist.js';
 import { parseLyrics } from '../../domain/lyrics.js';
 import { createRequestLogger } from '../../utils/requestLogger.js';
+import { httpError } from '../../utils/security.js';
 import dotenv from 'dotenv';
 dotenv.config();
 
@@ -55,13 +56,45 @@ const mediaConvert = new MediaConvertClient({
   endpoint: process.env.AWS_MEDIACONVERT_ENDPOINT
 });
 
+const ALLOWED_MEDIA_MIME_TYPES = new Set([
+  'video/mp4',
+  'video/quicktime',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/mp4',
+  'audio/m4a',
+  'audio/x-m4a',
+  'audio/wav',
+  'audio/x-wav',
+  'audio/wave',
+]);
+
+export function sanitizeUploadFilename(filename) {
+  if (typeof filename !== 'string') throw httpError(400, 'Invalid filename');
+  const trimmed = filename.trim();
+  if (!trimmed || trimmed.length > 240 || /[\\/]/.test(trimmed) || /[\u0000-\u001f\u007f]/.test(trimmed) || trimmed === '.' || trimmed === '..' || trimmed.includes('..')) {
+    throw httpError(400, 'Invalid filename');
+  }
+
+  const extMatch = trimmed.match(/(\.[a-zA-Z0-9]{1,10})$/);
+  const ext = extMatch ? extMatch[1].toLowerCase() : '';
+  const rawBase = ext ? trimmed.slice(0, -ext.length) : trimmed;
+  const cleanBase = rawBase
+    .replace(/[^a-zA-Z0-9_.-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^[-.]+|[-.]+$/g, '')
+    .slice(0, 165);
+
+  return `${cleanBase || 'upload'}${ext}`;
+}
+
 const initiateUpload = async (userId, { filename, contentType }) => {
   const log = createRequestLogger({ userId });
   log.info(`Initiating multipart upload for file: ${filename}`);
 
-  if (!['video/mp4','video/quicktime','audio/mpeg','audio/mp4','audio/x-m4a','audio/wav','audio/x-wav'].includes(contentType))throw new Error('Unsupported media format');
-  if (typeof filename !== 'string' || filename.length > 200 || /[\\/]/.test(filename) || !/^[a-zA-Z0-9_. -]+$/.test(filename)) throw new Error('Invalid filename');
-  const key = `uploads/${userId}/${uuidv4()}/${filename}`;
+  if (!ALLOWED_MEDIA_MIME_TYPES.has(contentType)) throw httpError(400, 'Unsupported media format');
+  const safeFilename = sanitizeUploadFilename(filename);
+  const key = `uploads/${userId}/${uuidv4()}/${safeFilename}`;
 
   const command = new CreateMultipartUploadCommand({
     Bucket: process.env.AWS_S3_BUCKET,
@@ -333,9 +366,10 @@ const initiateThumbnailUpload = async (userId, mediaId, { filename, contentType 
     if (!media || String(media.uploadedBy) !== String(userId)) throw new Error('Media not found or unauthorized');
   }
 
+  const safeFilename = sanitizeUploadFilename(filename);
   const key = mediaId
-    ? `thumbnails/${userId}/${mediaId}/${uuidv4()}/${filename}`
-    : `thumbnails/${userId}/uploads/${uuidv4()}/${filename}`;
+    ? `thumbnails/${userId}/${mediaId}/${uuidv4()}/${safeFilename}`
+    : `thumbnails/${userId}/uploads/${uuidv4()}/${safeFilename}`;
 
   const command = new PutObjectCommand({
     Bucket: process.env.AWS_S3_BUCKET,

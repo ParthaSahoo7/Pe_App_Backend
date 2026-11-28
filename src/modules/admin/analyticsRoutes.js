@@ -109,6 +109,8 @@ router.get('/overview', action(async (req, res) => {
     userSeriesAgg,
     orderSeriesAgg,
     topContentRaw,
+    viewsByTypeAgg,
+    recentActivityRaw,
   ] = await Promise.all([
     Media.aggregate([
       { $match: { isDeleted: { $ne: true } } },
@@ -304,6 +306,26 @@ router.get('/overview', action(async (req, res) => {
       .sort({ views: -1, likeCount: -1 })
       .limit(5)
       .lean(),
+
+    Media.aggregate([
+      { $match: { isDeleted: { $ne: true } } },
+      {
+        $group: {
+          _id: '$type',
+          count: { $sum: 1 },
+          views: { $sum: '$views' },
+          likes: { $sum: '$likeCount' },
+          shares: { $sum: '$sharesCount' },
+        },
+      },
+    ]),
+
+    AnalyticsEvent.find()
+      .sort({ createdAt: -1 })
+      .limit(12)
+      .populate('mediaId', 'title type thumbnailUrl')
+      .populate('userId', 'username')
+      .lean(),
   ]);
 
   const mediaStats = mediaSummary[0] || {
@@ -340,7 +362,8 @@ router.get('/overview', action(async (req, res) => {
       ? progressStats.totalWatchSeconds
       : 0;
 
-  const totalWatchHours = Number(((hasEventWatchTime ? currentEvents.watchSeconds : progressStats.totalWatchSeconds) / 3600).toFixed(1));
+  const totalWatchSecAll = hasEventWatchTime ? currentEvents.watchSeconds : progressStats.totalWatchSeconds;
+  const totalWatchHours = Number((totalWatchSecAll / 3600).toFixed(1));
   const windowWatchHours = Number((watchSeconds / 3600).toFixed(1));
   const windowViews = currentEvents.qualifiedViews || (windowKey === 'all' ? mediaStats.totalViews : historyWindowCount);
   const windowStreams = currentEvents.playStarts || windowViews;
@@ -369,6 +392,7 @@ router.get('/overview', action(async (req, res) => {
       streams,
       uniqueListeners: listenersCount,
       watchHours: Number((dayWatchSec / 3600).toFixed(2)),
+      watchSeconds: Math.round(dayWatchSec),
       completions,
       newUsers: userMap.get(date) || 0,
       revenue: Number((ord?.revenue || 0).toFixed(2)),
@@ -392,7 +416,9 @@ router.get('/overview', action(async (req, res) => {
         windowStreams,
         uniqueListeners,
         totalWatchHours,
+        totalWatchSeconds: Math.round(totalWatchSecAll),
         windowWatchHours,
+        windowWatchSeconds: Math.round(watchSeconds),
         avgSessionSeconds,
         activeSubscribers: subStats.count,
         estimatedMrr: Number((subStats.mrr || 0).toFixed(2)),
@@ -445,6 +471,28 @@ router.get('/overview', action(async (req, res) => {
         drafts: mediaStats.draftCount,
       },
       topGenres: genreAgg.map((g) => ({ genre: g.name, count: g.count, views: g.views })),
+      viewsByType: ['music', 'movie', 'podcast'].map((t) => {
+        const row = viewsByTypeAgg.find((r) => r._id === t);
+        return {
+          type: t,
+          count: row?.count || 0,
+          views: row?.views || 0,
+          likes: row?.likes || 0,
+          shares: row?.shares || 0,
+        };
+      }),
+      recentActivity: recentActivityRaw
+        .filter((ev) => ev.mediaId)
+        .map((ev) => ({
+          _id: ev._id,
+          eventType: ev.eventType,
+          seconds: ev.seconds || 0,
+          createdAt: ev.createdAt,
+          username: ev.userId?.username || 'Listener',
+          mediaId: ev.mediaId._id,
+          mediaTitle: ev.mediaId.title,
+          mediaType: ev.mediaId.type,
+        })),
       timeSeries,
       topContent,
     },
@@ -558,6 +606,7 @@ async function queryMediaAnalytics({ search, type, visibility, sortBy = 'views',
       favouriteCount: favCount,
       downloadCount,
       watchHours,
+      watchSeconds: Math.round(actualWatchSec),
       avgViewDurationSec,
       completionRate,
       hasSyncedLyrics,
@@ -601,9 +650,10 @@ async function queryMediaAnalytics({ search, type, visibility, sortBy = 'views',
       acc.totalSaves += item.favouriteCount;
       acc.totalDownloads += item.downloadCount;
       acc.totalWatchHours += item.watchHours;
+      acc.totalWatchSeconds += item.watchSeconds || 0;
       return acc;
     },
-    { totalViews: 0, totalLikes: 0, totalShares: 0, totalSaves: 0, totalDownloads: 0, totalWatchHours: 0 }
+    { totalViews: 0, totalLikes: 0, totalShares: 0, totalSaves: 0, totalDownloads: 0, totalWatchHours: 0, totalWatchSeconds: 0 }
   );
   summary.totalWatchHours = Number(summary.totalWatchHours.toFixed(1));
 
@@ -782,6 +832,7 @@ async function queryArtistsAnalytics({ search, sortBy = 'views', sortOrder = 'de
       totalSaves,
       totalDownloads,
       watchHours,
+      watchSeconds: Math.round(watchSec),
       engagementScore,
       topMedia: artistMedia.slice(0, 5).map((m) => ({
         _id: m._id,
@@ -898,6 +949,7 @@ router.get('/artists/:id', action(async (req, res) => {
     label,
     streams: trendMap.get(date)?.streams || 0,
     watchHours: Number(((trendMap.get(date)?.watchSeconds || 0) / 3600).toFixed(2)),
+    watchSeconds: Math.round(trendMap.get(date)?.watchSeconds || 0),
   }));
 
   res.json({
@@ -914,6 +966,7 @@ router.get('/artists/:id', action(async (req, res) => {
         totalLikes: mediaItems.reduce((s, m) => s + (m.likeCount || 0), 0),
         totalShares: mediaItems.reduce((s, m) => s + (m.sharesCount || 0), 0),
         watchHours: Number(((progressAgg[0]?.totalWatchSeconds || 0) / 3600).toFixed(2)),
+        watchSeconds: Math.round(progressAgg[0]?.totalWatchSeconds || 0),
       },
       catalog: mediaItems,
       dailyTrend,
@@ -1034,6 +1087,7 @@ router.get('/media/:id', action(async (req, res) => {
         favouriteCount: favCount,
         downloadCount: dlCount,
         watchHours: Number((totalWatchSeconds / 3600).toFixed(2)),
+        watchSeconds: Math.round(totalWatchSeconds),
         hasLyrics: Boolean(media.lyrics?.text || media.lyrics?.lines?.length),
         hasSyncedLyrics: Boolean(media.lyrics?.lines?.length),
         isPublished: media.isPublished,
@@ -1057,9 +1111,10 @@ router.get('/media/:id', action(async (req, res) => {
  * Users, Verification, Subscription Plan Tiers, Providers, Playlists, Offline & Push Reach
  */
 router.get('/audience', action(async (req, res) => {
-  const { windowKey, currentStart } = parseAnalyticsWindow(req.query.window);
+  const { windowKey, days, currentStart } = parseAnalyticsWindow(req.query.window);
   const currentCreatedMatch = currentStart ? { createdAt: { $gte: currentStart } } : {};
   const sevenDaysFromNow = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+  const trendStart = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
 
   const [
     userSummaryAgg,
@@ -1077,6 +1132,8 @@ router.get('/audience', action(async (req, res) => {
     downloadAgg,
     pushDevices,
     pushDeliveryAgg,
+    dailySignupsAgg,
+    dailyActiveListenersAgg,
   ] = await Promise.all([
     User.aggregate([
       { $match: { isDeleted: { $ne: true } } },
@@ -1162,6 +1219,14 @@ router.get('/audience', action(async (req, res) => {
         },
       },
     ]),
+    User.aggregate([
+      { $match: { isDeleted: { $ne: true }, createdAt: { $gte: trendStart } } },
+      { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } }, count: { $sum: 1 } } },
+    ]),
+    AnalyticsEvent.aggregate([
+      { $match: { userId: { $ne: null }, createdAt: { $gte: trendStart } } },
+      { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } }, users: { $addToSet: '$userId' } } },
+    ]),
   ]);
 
   const u = userSummaryAgg[0] || { total: 0, verified: 0, banned: 0, deactivated: 0, artists: 0, admins: 0 };
@@ -1190,6 +1255,14 @@ router.get('/audience', action(async (req, res) => {
   const dlTotalCount = downloadAgg.reduce((s, d) => s + d.count, 0);
   const dlTotalBytes = downloadAgg.reduce((s, d) => s + (d.totalBytes || 0), 0);
   const pushMap = new Map(pushDeliveryAgg.map((p) => [p._id, p.count]));
+  const signupDayMap = new Map(dailySignupsAgg.map((d) => [d._id, d.count]));
+  const activeDayMap = new Map(dailyActiveListenersAgg.map((d) => [d._id, (d.users || []).filter(Boolean).length]));
+  const dailyAudience = buildContinuousDates(days).map(({ date, label }) => ({
+    date,
+    label,
+    newUsers: signupDayMap.get(date) || 0,
+    activeListeners: activeDayMap.get(date) || 0,
+  }));
 
   res.json({
     data: {
@@ -1231,6 +1304,7 @@ router.get('/audience', action(async (req, res) => {
         pushSent: pushMap.get('sent') || pushMap.get('delivered') || 0,
         pushFailed: pushMap.get('failed') || 0,
       },
+      dailyAudience,
     },
   });
 }));

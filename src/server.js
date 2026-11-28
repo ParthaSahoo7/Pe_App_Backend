@@ -39,6 +39,22 @@ const startServer = async () => {
           // Silent catch for transient errors
         }
       }, INGEST_POLL_INTERVAL_MS);
+
+      // Background push delivery & scheduled broadcast worker
+      const PUSH_POLL_INTERVAL_MS = 15000; // 15 seconds
+      let pushTickRunning = false;
+      setInterval(async () => {
+        if (process.env.PUSH_ENABLED !== 'true' || pushTickRunning) return;
+        pushTickRunning = true;
+        try {
+          const { deliverPushes } = await import('./modules/push/pushService.js');
+          await deliverPushes();
+        } catch {
+          // Silent catch for transient push provider errors
+        } finally {
+          pushTickRunning = false;
+        }
+      }, PUSH_POLL_INTERVAL_MS);
     });
   } catch (serverError) {
     logger.error('❌ Failed to start server:', serverError);

@@ -50,12 +50,13 @@ const initiateUploadController = async (req, res) => {
   } catch (error) {
     console.log("error", error);
     log.error(`Error initiating upload: ${error.message}`);
-    return res.status(500).json(
+    const status = error.status && error.status >= 400 && error.status < 500 ? error.status : 500;
+    return res.status(status).json(
       errorResponse(
         {
-          message: "Failed to initiate upload. Please try again.",
+          message: status < 500 ? error.message : "Failed to initiate upload. Please try again.",
         },
-        500
+        status
       )
     );
   }
