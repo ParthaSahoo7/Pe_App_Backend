@@ -40,6 +40,7 @@ import Subscription from '../../models/Subscription.js';
 import Audit from '../../models/AuditEvent.js';
 import HeroBanner from '../../models/HeroBanner.js';
 import RadioStation from '../../models/RadioStation.js';
+import { DEFAULT_RADIO_STATIONS, sanitizeStreamUrl } from '../../domain/radioCatalog.js';
 import Notification from '../../models/Notification.js';
 import {httpError} from '../../utils/security.js';
 import { invalidateCache } from '../../utils/cache.js';
@@ -1642,16 +1643,52 @@ router.get('/radio-stations', action(async (req, res) => {
   res.json({ data: stations });
 }));
 
+router.post('/radio-stations/seed-defaults', action(async (req, res) => {
+  const synced = [];
+  for (const st of DEFAULT_RADIO_STATIONS) {
+    const doc = await RadioStation.findOneAndUpdate(
+      { name: st.name },
+      {
+        $set: {
+          frequency: st.frequency,
+          tagline: st.tagline,
+          genre: st.genre,
+          color: st.color,
+          badge: st.badge,
+          order: st.order,
+          coverImage: st.coverImage,
+          isActive: true,
+        },
+        $setOnInsert: {
+          listeners: st.listeners,
+          playbackMode: st.playbackMode,
+          isPremium: st.isPremium,
+        },
+      },
+      { upsert: true, new: true }
+    );
+    synced.push(doc);
+  }
+  await audited(req, 'radioStation.seed_defaults', 'radio_catalog', ['stations'], async () => ({
+    title: 'Music Collision Radio Flagship Stations',
+  }));
+  res.json({ data: synced, message: 'Synced Collision Go-Go, Hip-Hop, R&B, Pop, Talk & Lo-Fi stations.' });
+}));
+
 router.post('/radio-stations', action(async (req, res) => {
   const patch = pick(req.body, [
     'name',
+    'frequency',
     'tagline',
     'genre',
     'color',
     'badge',
     'listeners',
     'streamUrl',
+    'playbackMode',
+    'isPremium',
     'coverImage',
+    'playlistId',
     'curatedMediaIds',
     'isActive',
     'order',
@@ -1659,9 +1696,19 @@ router.post('/radio-stations', action(async (req, res) => {
   if (!patch.name || typeof patch.name !== 'string' || !patch.name.trim()) {
     throw httpError(400, 'Station name is required.');
   }
+  if (patch.streamUrl !== undefined) {
+    const trimmed = String(patch.streamUrl || '').trim();
+    if (trimmed) {
+      const clean = sanitizeStreamUrl(trimmed);
+      if (!clean) throw httpError(400, 'Stream URL must be a valid http or https audio URL.');
+      patch.streamUrl = clean;
+    } else {
+      patch.streamUrl = '';
+    }
+  }
 
   const stationId = new mongoose.Types.ObjectId();
-  const station = await audited(req, 'radioStation.create', stationId, Object.keys(patch), async session => {
+  const station = await audited(req, 'radioStation.create', stationId, Object.keys(patch), async (session) => {
     return (await RadioStation.create([{ _id: stationId, ...patch }], { session }))[0];
   });
   res.status(201).json({ data: station });
@@ -1671,19 +1718,33 @@ router.patch('/radio-stations/:id', action(async (req, res) => {
   const stationId = id(req.params.id);
   const patch = pick(req.body, [
     'name',
+    'frequency',
     'tagline',
     'genre',
     'color',
     'badge',
     'listeners',
     'streamUrl',
+    'playbackMode',
+    'isPremium',
     'coverImage',
+    'playlistId',
     'curatedMediaIds',
     'isActive',
     'order',
   ]);
+  if (patch.streamUrl !== undefined) {
+    const trimmed = String(patch.streamUrl || '').trim();
+    if (trimmed) {
+      const clean = sanitizeStreamUrl(trimmed);
+      if (!clean) throw httpError(400, 'Stream URL must be a valid http or https audio URL.');
+      patch.streamUrl = clean;
+    } else {
+      patch.streamUrl = '';
+    }
+  }
 
-  const station = await audited(req, 'radioStation.update', stationId, Object.keys(patch), async session => {
+  const station = await audited(req, 'radioStation.update', stationId, Object.keys(patch), async (session) => {
     const updated = await RadioStation.findByIdAndUpdate(stationId, { $set: patch }, { new: true, session });
     if (!updated) throw httpError(404, 'Radio station not found.');
     return updated;

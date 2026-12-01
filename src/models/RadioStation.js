@@ -9,6 +9,11 @@ const RadioStationSchema = new Schema(
       required: true,
       trim: true,
     },
+    frequency: {
+      type: String,
+      default: 'MCR LIVE',
+      trim: true,
+    },
     tagline: {
       type: String,
       default: '',
@@ -34,10 +39,24 @@ const RadioStationSchema = new Schema(
       default: '12.4k',
       trim: true,
     },
+    tuneCount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
     streamUrl: {
       type: String,
       default: '',
       trim: true,
+    },
+    playbackMode: {
+      type: String,
+      enum: ['auto', 'stream', 'catalog'],
+      default: 'auto',
+    },
+    isPremium: {
+      type: Boolean,
+      default: false,
     },
     coverImage: {
       type: String,
