@@ -32,6 +32,9 @@ export async function createMediaGrant(userId, mediaId, { download = false, qual
     if (!download && (media.mediaUrl || media.streamUrl)) {
       url = media.streamUrl || media.mediaUrl;
       mimeType = media.downloadMimeType || (media.type === 'movie' ? 'video/mp4' : 'audio/mpeg');
+    } else if (rendition?.externalUrl) {
+      url = rendition.externalUrl;
+      mimeType = rendition.mimeType || (media.type === 'movie' ? 'video/mp4' : 'audio/mpeg');
     } else {
       let playableKey = rendition?.key || media.downloadS3Key;
       let playableMime = rendition?.mimeType || media.downloadMimeType;
@@ -69,5 +72,5 @@ export async function createMediaGrant(userId, mediaId, { download = false, qual
     : recordPlayStart({ userId, media }));
   return { mediaId: String(media._id), title: media.title, artist: artistName, artistName, artwork: media.thumbnailUrl, type: media.type, duration: media.duration || 0,
     url, headers, mimeType, streamQuality, streamOptions:options, selectedStreamQuality:selected?.quality, accessExpiresAt, offlineExpiresAt: download ? new Date(until).toISOString() : null,
-    bytes: rendition?.bytes||media.downloadBytes, quality: rendition?.quality, qualityLabel: rendition?.label, lyrics: media.lyrics, serverTime: new Date().toISOString() };
+    bytes: rendition?.bytes || media.downloadBytes || 0, quality: rendition?.quality, qualityLabel: rendition?.label, lyrics: media.lyrics, serverTime: new Date().toISOString() };
 }

@@ -132,6 +132,7 @@ export function summarizeCampaignRows(campaigns = [], deliveryAggs = []) {
     const queuedCount = agg ? agg.queuedCount + agg.processingCount : 0;
     const openedCount = Math.max(camp.openedCount || 0, agg?.openedDeliveries || 0);
     const denominator = deliveredCount || sentCount;
+    const deliveryRate = sentCount > 0 ? Math.min(100, Number(((deliveredCount / sentCount) * 100).toFixed(1))) : 0;
     const openRate = denominator > 0 ? Math.min(100, Number(((openedCount / denominator) * 100).toFixed(1))) : 0;
 
     let derivedStatus = camp.status || 'dispatched';
@@ -165,6 +166,7 @@ export function summarizeCampaignRows(campaigns = [], deliveryAggs = []) {
       failedCount,
       queuedCount,
       openedCount,
+      deliveryRate,
       openRate,
     });
   }
@@ -173,6 +175,8 @@ export function summarizeCampaignRows(campaigns = [], deliveryAggs = []) {
   for (const [eventKey, agg] of statsByKey.entries()) {
     if (seenKeys.has(eventKey)) continue;
     const denominator = agg.deliveredCount || agg.totalCount;
+    const deliveryRate =
+      agg.totalCount > 0 ? Math.min(100, Number(((agg.deliveredCount / agg.totalCount) * 100).toFixed(1))) : 0;
     const openRate =
       denominator > 0 ? Math.min(100, Number(((agg.openedDeliveries / denominator) * 100).toFixed(1))) : 0;
     let status = 'delivered';
@@ -200,6 +204,7 @@ export function summarizeCampaignRows(campaigns = [], deliveryAggs = []) {
       failedCount: agg.failedCount,
       queuedCount: agg.queuedCount + agg.processingCount,
       openedCount: agg.openedDeliveries,
+      deliveryRate,
       openRate,
     });
   }

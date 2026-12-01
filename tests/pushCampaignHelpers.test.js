@@ -90,6 +90,32 @@ test('summarizeCampaignRows aggregates open rate and status accurately', () => {
   assert.equal(rows.length, 1);
   assert.equal(rows[0].status, 'delivered');
   assert.equal(rows[0].deliveredCount, 4);
+  assert.equal(rows[0].deliveryRate, 100);
   assert.equal(rows[0].openedCount, 3);
   assert.equal(rows[0].openRate, 75);
+});
+
+test('summarizeCampaignRows computes partial deliveryRate for legacy dispatches', () => {
+  const rows = summarizeCampaignRows(
+    [],
+    [
+      {
+        _id: 'legacy:drop:1',
+        totalCount: 5,
+        queuedCount: 0,
+        processingCount: 0,
+        deliveredCount: 4,
+        failedCount: 1,
+        openedDeliveries: 2,
+        sampleTitle: 'Legacy Drop',
+        sampleBody: 'Out now',
+        latestAt: new Date('2026-11-29T12:00:00Z'),
+      },
+    ]
+  );
+
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].deliveryRate, 80);
+  assert.equal(rows[0].openRate, 50);
+  assert.equal(rows[0].failedCount, 1);
 });

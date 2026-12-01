@@ -1358,6 +1358,183 @@ router.get('/broadcasts', action(async (req, res) => {
   res.json({ data: summarizeCampaignRows(campaigns, deliveryAggs) });
 }));
 
+router.get('/broadcasts/:eventKey/details', action(async (req, res) => {
+  const eventKey = decodeURIComponent(req.params.eventKey || '').trim();
+  if (!eventKey) throw httpError(400, 'Event key is required.');
+
+  const [campaign, deliveries] = await Promise.all([
+    ScheduledBroadcast.findOne({ eventKey }).lean(),
+    Delivery.find({ eventKey })
+      .sort({ openedAt: -1, updatedAt: -1 })
+      .limit(120)
+      .select(
+        'userId token status attempts ticketId openedAt createdAt updatedAt title subtitle body imageUrl ctaLabel category channelId categoryId data'
+      )
+      .lean(),
+  ]);
+
+  if (!campaign && deliveries.length === 0) {
+    throw httpError(404, 'Campaign not found.');
+  }
+
+  const userIds = [...new Set(deliveries.map((d) => String(d.userId || '')).filter(Boolean))];
+  const tokens = [...new Set(deliveries.map((d) => d.token).filter(Boolean))];
+
+  const [users, devices, statusAgg] = await Promise.all([
+    userIds.length
+      ? User.find({ _id: { $in: userIds } })
+          .select('username firstName lastName email')
+          .lean()
+      : [],
+    tokens.length
+      ? Device.find({ token: { $in: tokens } })
+          .select('token platform deviceName appVersion')
+          .lean()
+      : [],
+    Delivery.aggregate([
+      { $match: { eventKey } },
+      {
+        $group: {
+          _id: null,
+          totalCount: { $sum: 1 },
+          queuedCount: { $sum: { $cond: [{ $eq: ['$status', 'queued'] }, 1, 0] } },
+          processingCount: { $sum: { $cond: [{ $eq: ['$status', 'processing'] }, 1, 0] } },
+          receiptPendingCount: { $sum: { $cond: [{ $eq: ['$status', 'receipt'] }, 1, 0] } },
+          confirmedDeliveredCount: { $sum: { $cond: [{ $eq: ['$status', 'delivered'] }, 1, 0] } },
+          deliveredCount: { $sum: { $cond: [{ $in: ['$status', ['delivered', 'receipt']] }, 1, 0] } },
+          failedCount: { $sum: { $cond: [{ $eq: ['$status', 'failed'] }, 1, 0] } },
+          openedDeliveries: { $sum: { $cond: [{ $ifNull: ['$openedAt', false] }, 1, 0] } },
+        },
+      },
+    ]),
+  ]);
+
+  const userMap = new Map(users.map((u) => [String(u._id), u]));
+  const deviceMap = new Map(devices.map((d) => [d.token, d]));
+  const agg = statusAgg[0] || {
+    totalCount: 0,
+    queuedCount: 0,
+    processingCount: 0,
+    receiptPendingCount: 0,
+    confirmedDeliveredCount: 0,
+    deliveredCount: 0,
+    failedCount: 0,
+    openedDeliveries: 0,
+  };
+
+  const allDeliveryTokens =
+    deliveries.length === agg.totalCount
+      ? deliveries.map((d) => ({ token: d.token, status: d.status, openedAt: d.openedAt }))
+      : await Delivery.find({ eventKey }).select('token status openedAt').lean();
+  const missingTokens = [
+    ...new Set(allDeliveryTokens.map((d) => d.token).filter((t) => t && !deviceMap.has(t))),
+  ];
+  if (missingTokens.length) {
+    const extraDevices = await Device.find({ token: { $in: missingTokens } })
+      .select('token platform deviceName appVersion')
+      .lean();
+    for (const d of extraDevices) deviceMap.set(d.token, d);
+  }
+
+  const platformBreakdown = {
+    android: { total: 0, delivered: 0, failed: 0, opened: 0 },
+    ios: { total: 0, delivered: 0, failed: 0, opened: 0 },
+    unknown: { total: 0, delivered: 0, failed: 0, opened: 0 },
+  };
+  for (const row of allDeliveryTokens) {
+    const dev = deviceMap.get(row.token);
+    const plat = ['android', 'ios'].includes(dev?.platform) ? dev.platform : 'unknown';
+    platformBreakdown[plat].total += 1;
+    if (row.status === 'delivered' || row.status === 'receipt') platformBreakdown[plat].delivered += 1;
+    if (row.status === 'failed') platformBreakdown[plat].failed += 1;
+    if (row.openedAt) platformBreakdown[plat].opened += 1;
+  }
+
+  const sentCount = agg.totalCount || campaign?.queuedCount || campaign?.targetedCount || 0;
+  const targetedCount = campaign?.targetedCount || sentCount;
+  const deliveredCount = agg.deliveredCount || 0;
+  const failedCount = agg.failedCount || 0;
+  const queuedCount = (agg.queuedCount || 0) + (agg.processingCount || 0);
+  const openedCount = Math.max(campaign?.openedCount || 0, agg.openedDeliveries || 0);
+  const deliveryRate =
+    sentCount > 0 ? Math.min(100, Number(((deliveredCount / sentCount) * 100).toFixed(1))) : 0;
+  const openDenominator = deliveredCount || sentCount;
+  const openRate =
+    openDenominator > 0 ? Math.min(100, Number(((openedCount / openDenominator) * 100).toFixed(1))) : 0;
+  const failureRate =
+    sentCount > 0 ? Math.min(100, Number(((failedCount / sentCount) * 100).toFixed(1))) : 0;
+
+  let summaryRow = summarizeCampaignRows(
+    campaign ? [campaign] : [],
+    campaign
+      ? [{ _id: eventKey, ...agg }]
+      : [
+          {
+            _id: eventKey,
+            ...agg,
+            sampleTitle: deliveries[0]?.title || 'Notification Dispatch',
+            sampleSubtitle: deliveries[0]?.subtitle || '',
+            sampleBody: deliveries[0]?.body || '',
+            sampleImageUrl: deliveries[0]?.imageUrl || '',
+            sampleCategory: deliveries[0]?.category || 'broadcast',
+            latestAt: deliveries[0]?.createdAt || null,
+          },
+        ]
+  )[0];
+
+  if (summaryRow && deliveries[0]) {
+    summaryRow = {
+      ...summaryRow,
+      ctaLabel: summaryRow.ctaLabel || deliveries[0].ctaLabel || '',
+      data: Object.keys(summaryRow.data || {}).length ? summaryRow.data : deliveries[0].data || {},
+    };
+  }
+
+  const recipientRows = deliveries.map((d) => {
+    const user = userMap.get(String(d.userId || ''));
+    const device = deviceMap.get(d.token);
+    const fullName = [user?.firstName, user?.lastName].filter(Boolean).join(' ').trim();
+    return {
+      _id: d._id,
+      userId: d.userId,
+      username: user?.username || '',
+      fullName,
+      email: user?.email || '',
+      platform: device?.platform || 'unknown',
+      deviceName: device?.deviceName || 'Device',
+      appVersion: device?.appVersion || '',
+      tokenPreview: d.token ? `${d.token.slice(0, 22)}...${d.token.slice(-6)}` : '',
+      status: d.status,
+      attempts: d.attempts || 0,
+      openedAt: d.openedAt || null,
+      sentAt: d.updatedAt || d.createdAt,
+      createdAt: d.createdAt,
+    };
+  });
+
+  res.json({
+    data: {
+      campaign: summaryRow,
+      metrics: {
+        targetedCount,
+        sentCount,
+        deliveredCount,
+        confirmedDeliveredCount: agg.confirmedDeliveredCount || 0,
+        receiptPendingCount: agg.receiptPendingCount || 0,
+        queuedCount,
+        failedCount,
+        openedCount,
+        deliveryRate,
+        openRate,
+        failureRate,
+      },
+      platformBreakdown,
+      deliveries: recipientRows,
+      truncated: agg.totalCount > recipientRows.length,
+    },
+  });
+}));
+
 router.post('/broadcast', action(async (req, res) => {
   const {
     title,

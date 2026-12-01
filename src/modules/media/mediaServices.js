@@ -140,7 +140,7 @@ const getPresignedUrls = async (userId, uploadId, key, partNumbers) => {
   return urls;
 };
 
-const completeUpload = async (userId, { uploadId, key, title, description, type, genres, tags, parts, thumbnailKey, thumbnailUrl, visibility, isPremium, artistId, name, lyricsText, lyricsLanguage }) => {
+const completeUpload = async (userId, { uploadId, key, title, description, type, genres, tags, parts, thumbnailKey, thumbnailUrl, visibility, isPremium, downloadEnabled, artistId, name, lyricsText, lyricsLanguage }) => {
   const log = createRequestLogger({ userId });
   log.info(`Completing multipart upload for key: ${key}`);
 
@@ -215,6 +215,7 @@ const completeUpload = async (userId, { uploadId, key, title, description, type,
     thumbnailUrl: finalThumbnailUrl,
     visibility: selectedVisibility,
     isPremium: isPrem,
+    downloadEnabled: downloadEnabled === undefined ? true : Boolean(downloadEnabled === true || downloadEnabled === 'true'),
     isPublished: selectedVisibility === 'public' || selectedVisibility === 'unlisted',
     reviewStatus: isApproved ? 'approved' : 'draft',
     ...(isApproved ? { reviewedAt: new Date(), reviewedBy: userId } : {}),
