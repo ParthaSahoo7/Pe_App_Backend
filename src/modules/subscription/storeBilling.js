@@ -75,7 +75,9 @@ export async function verifyPurchase(userId, { provider, transactionId, purchase
  const accountId = await billingAccount(userId);
  const existing = await Purchase.findOne({ provider, originalId: verified.originalId });
  if ((existing && String(existing.userId) !== String(userId)) || (!existing && verified.accountId !== accountId)) throw httpError(403, 'This purchase belongs to another account.');
- const plan = await Plan.findOne({ [provider === 'apple' ? 'appleProductId' : 'googleProductId']: verified.productId, isActive: true });
+ const skuField = provider === 'apple' ? 'appleProductId' : 'googleProductId';
+ const annualSkuField = provider === 'apple' ? 'appleAnnualProductId' : 'googleAnnualProductId';
+ const plan = await Plan.findOne({ $or: [{ [skuField]: verified.productId }, { [annualSkuField]: verified.productId }], isActive: true });
  if (!plan) throw httpError(400, 'This product is not configured.');
  const session = await mongoose.startSession();
  try { await session.withTransaction(async () => {

@@ -27,6 +27,11 @@ import express from 'express';
 import mongoose from 'mongoose';
 import authorizeUser,{requireRole} from '../../middlewares/authorizeUser.js';
 import Media from '../../models/Media.js';
+import {
+  ALLOWED_PLAN_NAMES,
+  BOOLEAN_CAPABILITY_KEYS,
+  DEFAULT_MEMBERSHIP_PLANS,
+} from '../../domain/membershipCatalog.js';
 import MediaVariant from '../../models/MediaVariant.js';
 import Order from '../../models/Order.js';
 import Payment from '../../models/Payment.js';
@@ -329,13 +334,94 @@ router.delete('/products/:id', action(async (req, res) => {
   res.json({ data: item, message: 'Product deleted successfully.' });
 }));
 
-router.post('/plans',action(async(req,res)=>{
- const patch=pick(req.body,['name','price','description','durationMonths','appleProductId','googleProductId','capabilities']);
- if(!['Free','Premium','Premium+'].includes(patch.name)||typeof patch.description!=='string'||!patch.description.trim()||!Number.isFinite(patch.price)||patch.price<0||!Number.isInteger(patch.durationMonths)||patch.durationMonths<0)throw httpError(400,'Enter a supported name, description, price and duration.');
- if(patch.capabilities){for(const key of ['musicStream','movieStream','audioDownload','videoDownload'])if(typeof patch.capabilities[key]!=='boolean')throw httpError(400,'Capability switches must be booleans.');if(![480,720,1080].includes(patch.capabilities.maxVideoHeight))throw httpError(400,'Choose a supported resolution.');}
- const planId=new mongoose.Types.ObjectId();const plan=await audited(req,'plan.create',planId,Object.keys(patch),async session=>(await Subscription.create([{_id:planId,...patch,isActive:false,currency:'USD'}],{session}))[0]);res.status(201).json({data:plan});
+router.post('/plans', action(async (req, res) => {
+  const patch = pick(req.body, [
+    'name',
+    'tagline',
+    'price',
+    'annualPrice',
+    'description',
+    'features',
+    'durationMonths',
+    'planLevel',
+    'appleProductId',
+    'googleProductId',
+    'appleAnnualProductId',
+    'googleAnnualProductId',
+    'capabilities',
+    'isActive',
+  ]);
+  if (
+    !ALLOWED_PLAN_NAMES.includes(patch.name) ||
+    typeof patch.description !== 'string' ||
+    !patch.description.trim() ||
+    !Number.isFinite(patch.price) ||
+    patch.price < 0 ||
+    !Number.isInteger(patch.durationMonths) ||
+    patch.durationMonths < 0
+  ) {
+    throw httpError(400, 'Enter a supported name, description, price and duration.');
+  }
+  if (patch.annualPrice !== undefined && (!Number.isFinite(patch.annualPrice) || patch.annualPrice < 0)) {
+    throw httpError(400, 'Enter a valid nonnegative annual price.');
+  }
+  if (patch.capabilities) {
+    for (const key of BOOLEAN_CAPABILITY_KEYS) {
+      if (patch.capabilities[key] !== undefined && typeof patch.capabilities[key] !== 'boolean') {
+        throw httpError(400, 'Capability switches must be booleans.');
+      }
+    }
+    if (![480, 720, 1080].includes(patch.capabilities.maxVideoHeight)) {
+      throw httpError(400, 'Choose a supported resolution.');
+    }
+  }
+  const defaultLevel = { Free: 0, Gold: 1, Platinum: 2, Diamond: 3, Premium: 1, 'Premium+': 2 }[patch.name] ?? 0;
+  const planId = new mongoose.Types.ObjectId();
+  const plan = await audited(req, 'plan.create', planId, Object.keys(patch), async (session) =>
+    (
+      await Subscription.create(
+        [
+          {
+            _id: planId,
+            planLevel: defaultLevel,
+            isActive: false,
+            ...patch,
+            currency: 'USD',
+          },
+        ],
+        { session }
+      )
+    )[0]
+  );
+  res.status(201).json({ data: plan });
 }));
-router.get('/plans',action(async(req,res)=>res.json({data:await Subscription.find().sort({price:1}).lean()})));
+router.get('/plans', action(async (req, res) => res.json({ data: await Subscription.find().sort({ planLevel: 1, price: 1 }).lean() })));
+router.post('/plans/seed-defaults', action(async (req, res) => {
+  const synced = [];
+  for (const plan of DEFAULT_MEMBERSHIP_PLANS) {
+    const doc = await Subscription.findOneAndUpdate(
+      { name: plan.name },
+      {
+        $set: {
+          planLevel: plan.planLevel,
+          price: plan.price,
+          annualPrice: plan.annualPrice,
+          currency: plan.currency,
+          durationMonths: plan.durationMonths,
+          isActive: plan.isActive,
+          tagline: plan.tagline,
+          description: plan.description,
+          features: plan.features,
+          capabilities: plan.capabilities,
+        },
+      },
+      { upsert: true, new: true }
+    );
+    synced.push(doc);
+  }
+  await audited(req, 'plan.seed_defaults', 'membership_catalog', ['plans'], async () => ({ title: 'Music Collision Radio 4-Tier Plans' }));
+  res.json({ data: synced, message: 'Synced Free, Gold, Platinum, and Diamond plans.' });
+}));
 router.post('/media/reconcile', action(async (req, res) => {
   await reconcileIngest();
   res.json({ success: true, message: 'Ingest reconciliation completed successfully.' });
@@ -913,11 +999,49 @@ router.get('/media/:id/preview', action(async (req, res) => {
     },
   });
 }));
-router.put('/plans/:id',action(async(req,res)=>{
- const planId=id(req.params.id),patch=pick(req.body,['name','price','currency','description','features','durationMonths','isActive','planLevel','capabilities','appleProductId','googleProductId']);
- for(const key of ['price','durationMonths'])if(patch[key]!==undefined&&(!Number.isFinite(patch[key])||patch[key]<0||(key==='durationMonths'&&!Number.isInteger(patch[key]))))throw httpError(400,'Enter a valid nonnegative price and whole-month duration.');
- if(patch.capabilities){for(const key of ['musicStream','movieStream','audioDownload','videoDownload'])if(typeof patch.capabilities[key]!=='boolean')throw httpError(400,'Capability switches must be booleans.');if(![480,720,1080].includes(patch.capabilities.maxVideoHeight))throw httpError(400,'Choose a supported video resolution.');}
- const result=await audited(req,'plan.update',planId,Object.keys(patch),async session=>{const plan=await Subscription.findById(planId).session(session)||new Subscription({_id:planId});Object.assign(plan,patch);return plan.save({session});});res.json({data:result});
+router.put('/plans/:id', action(async (req, res) => {
+  const planId = id(req.params.id);
+  const patch = pick(req.body, [
+    'name',
+    'tagline',
+    'price',
+    'annualPrice',
+    'currency',
+    'description',
+    'features',
+    'durationMonths',
+    'isActive',
+    'planLevel',
+    'capabilities',
+    'appleProductId',
+    'googleProductId',
+    'appleAnnualProductId',
+    'googleAnnualProductId',
+  ]);
+  for (const key of ['price', 'annualPrice', 'durationMonths']) {
+    if (
+      patch[key] !== undefined &&
+      (!Number.isFinite(patch[key]) || patch[key] < 0 || (key === 'durationMonths' && !Number.isInteger(patch[key])))
+    ) {
+      throw httpError(400, 'Enter a valid nonnegative price and whole-month duration.');
+    }
+  }
+  if (patch.capabilities) {
+    for (const key of BOOLEAN_CAPABILITY_KEYS) {
+      if (patch.capabilities[key] !== undefined && typeof patch.capabilities[key] !== 'boolean') {
+        throw httpError(400, 'Capability switches must be booleans.');
+      }
+    }
+    if (![480, 720, 1080].includes(patch.capabilities.maxVideoHeight)) {
+      throw httpError(400, 'Choose a supported video resolution.');
+    }
+  }
+  const result = await audited(req, 'plan.update', planId, Object.keys(patch), async (session) => {
+    const plan = (await Subscription.findById(planId).session(session)) || new Subscription({ _id: planId });
+    Object.assign(plan, patch);
+    return plan.save({ session });
+  });
+  res.json({ data: result });
 }));
 router.get('/orders', action(async (req, res) => {
   const { status, search, limit = 100 } = req.query;
