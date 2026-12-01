@@ -16,6 +16,8 @@ const AnalyticsEventSchema = new Schema(
         'like',
         'dislike',
         'favourite',
+        'radio_tune',
+        'radio_heartbeat',
       ],
       required: true,
       index: true,
@@ -23,6 +25,7 @@ const AnalyticsEventSchema = new Schema(
     userId: { type: Schema.Types.ObjectId, ref: 'UserAuth', index: true },
     mediaId: { type: Schema.Types.ObjectId, ref: 'Media', index: true },
     artistId: { type: Schema.Types.ObjectId, ref: 'Artist', index: true },
+    stationId: { type: Schema.Types.ObjectId, ref: 'RadioStation', index: true },
     mediaType: { type: String, enum: ['music', 'movie', 'podcast'] },
     seconds: { type: Number, default: 0, min: 0 },
     quality: { type: String },
@@ -34,6 +37,7 @@ const AnalyticsEventSchema = new Schema(
 AnalyticsEventSchema.index({ createdAt: -1, eventType: 1 });
 AnalyticsEventSchema.index({ mediaId: 1, eventType: 1, createdAt: -1 });
 AnalyticsEventSchema.index({ artistId: 1, eventType: 1, createdAt: -1 });
+AnalyticsEventSchema.index({ stationId: 1, eventType: 1, createdAt: -1 });
 AnalyticsEventSchema.index({ userId: 1, mediaId: 1, eventType: 1, createdAt: -1 });
 
 const AnalyticsEvent = mongoose.model('AnalyticsEvent', AnalyticsEventSchema);

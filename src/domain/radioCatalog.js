@@ -141,7 +141,54 @@ export function matchStationTracks(station, catalogMedia = []) {
   return [...basePool.slice(offset), ...basePool.slice(0, offset)];
 }
 
-export function enrichStationPayload(station, catalogMedia = []) {
+/**
+ * Computes the current live broadcast position on a station's continuous loop clock
+ * so every listener tuning into a station hears the same track at the same second.
+ */
+export function computeLiveRadioCursor(station, tracks = [], nowMs = Date.now()) {
+  const rotation = Array.isArray(tracks) ? tracks.filter(Boolean).slice(0, 25) : [];
+  if (rotation.length === 0) {
+    return {
+      orderedTracks: [],
+      startIndex: 0,
+      startPosition: 0,
+      serverTime: nowMs,
+    };
+  }
+
+  const durations = rotation.map((t) => {
+    const dur = Number(t?.duration);
+    return Number.isFinite(dur) && dur >= 10 ? Math.floor(dur) : 180;
+  });
+  const totalSeconds = durations.reduce((sum, d) => sum + d, 0);
+
+  const parsedAnchor = station?.createdAt ? Date.parse(station.createdAt) : 0;
+  const anchorMs = Number.isFinite(parsedAnchor) && parsedAnchor > 0 ? parsedAnchor : 0;
+  const elapsedSeconds = Math.max(0, Math.floor((nowMs - anchorMs) / 1000));
+  let offset = totalSeconds > 0 ? elapsedSeconds % totalSeconds : 0;
+
+  let startIndex = 0;
+  let startPosition = 0;
+  for (let i = 0; i < durations.length; i += 1) {
+    const dur = durations[i];
+    if (offset < dur) {
+      startIndex = i;
+      startPosition = offset;
+      break;
+    }
+    offset -= dur;
+  }
+
+  const orderedTracks = [...rotation.slice(startIndex), ...rotation.slice(0, startIndex)];
+  return {
+    orderedTracks,
+    startIndex,
+    startPosition,
+    serverTime: nowMs,
+  };
+}
+
+export function enrichStationPayload(station, catalogMedia = [], nowMs = Date.now()) {
   const cleanStreamUrl = sanitizeStreamUrl(station?.streamUrl || '');
   const tracks = matchStationTracks(station, catalogMedia);
   const modePref = station?.playbackMode || 'auto';
@@ -154,12 +201,19 @@ export function enrichStationPayload(station, catalogMedia = []) {
       ? 'stream'
       : 'catalog';
 
+  const cursor =
+    resolvedMode === 'catalog'
+      ? computeLiveRadioCursor(station, tracks, nowMs)
+      : { orderedTracks: tracks, startPosition: 0, serverTime: nowMs };
+
   return {
     ...station,
     streamUrl: cleanStreamUrl,
     isLiveStream: resolvedMode === 'stream',
     resolvedMode,
-    tracks,
-    trackCount: tracks.length,
+    tracks: cursor.orderedTracks,
+    trackCount: cursor.orderedTracks.length,
+    startPosition: cursor.startPosition,
+    serverTime: cursor.serverTime,
   };
 }

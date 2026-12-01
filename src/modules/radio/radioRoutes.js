@@ -1,6 +1,9 @@
 import express from 'express';
 import mongoose from 'mongoose';
+import jwt from 'jsonwebtoken';
 import RadioStation from '../../models/RadioStation.js';
+import RadioListener from '../../models/RadioListener.js';
+import AnalyticsEvent from '../../models/AnalyticsEvent.js';
 import Media from '../../models/Media.js';
 import { publicMedia } from '../../domain/catalog.js';
 import { DEFAULT_RADIO_STATIONS, enrichStationPayload } from '../../domain/radioCatalog.js';
@@ -8,6 +11,62 @@ import { httpError } from '../../utils/security.js';
 
 const router = express.Router();
 const action = (fn) => (req, res, next) => Promise.resolve(fn(req, res)).catch(next);
+
+const RADIO_PRESENCE_TTL_MS = 90 * 1000;
+
+function extractOptionalUserId(req) {
+  try {
+    const token = req.headers.authorization?.match(/^Bearer (.+)$/)?.[1];
+    const secret = process.env.JWT_SECRET_KEY;
+    if (!token || !secret || secret.length < 32) return undefined;
+    const decoded = jwt.verify(token, secret, { algorithms: ['HS256'] });
+    return decoded?.userId && mongoose.isValidObjectId(decoded.userId)
+      ? String(decoded.userId)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveListenerIdentity(req) {
+  const userId = extractOptionalUserId(req);
+  const rawClientKey =
+    (typeof req.body?.sessionId === 'string' && req.body.sessionId.trim()) ||
+    (typeof req.headers['x-session-id'] === 'string' && req.headers['x-session-id'].trim()) ||
+    '';
+  const sessionKey = userId
+    ? `user:${userId}`
+    : rawClientKey
+    ? `guest:${rawClientKey.slice(0, 80)}`
+    : `anon:${req.ip || 'unknown'}:${String(req.headers['user-agent'] || '').slice(0, 48)}`;
+  return { userId, sessionKey };
+}
+
+async function touchRadioPresence({ sessionKey, stationId, userId }) {
+  try {
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + RADIO_PRESENCE_TTL_MS);
+    await RadioListener.findOneAndUpdate(
+      { sessionKey },
+      { $set: { stationId, ...(userId ? { userId } : {}), lastPingAt: now, expiresAt } },
+      { upsert: true }
+    );
+  } catch {
+    // Presence telemetry must never block radio playback.
+  }
+}
+
+async function loadLiveCountsByStation() {
+  try {
+    const rows = await RadioListener.aggregate([
+      { $match: { expiresAt: { $gt: new Date() } } },
+      { $group: { _id: '$stationId', count: { $sum: 1 } } },
+    ]);
+    return new Map(rows.map((r) => [String(r._id), r.count || 0]));
+  } catch {
+    return new Map();
+  }
+}
 
 export async function ensureFlagshipStations() {
   const results = [];
@@ -44,7 +103,7 @@ router.get(
   '/stations',
   action(async (_req, res) => {
     await seedStationsIfEmpty();
-    const [stations, catalogMedia] = await Promise.all([
+    const [stations, catalogMedia, liveCounts] = await Promise.all([
       RadioStation.find({ isActive: true })
         .populate({
           path: 'curatedMediaIds',
@@ -70,9 +129,13 @@ router.get(
         .sort({ order: 1, createdAt: 1 })
         .lean(),
       loadPublicAudioCatalog(),
+      loadLiveCountsByStation(),
     ]);
 
-    const result = stations.map((st) => enrichStationPayload(st, catalogMedia));
+    const result = stations.map((st) => ({
+      ...enrichStationPayload(st, catalogMedia),
+      liveListenersNow: liveCounts.get(String(st._id)) || 0,
+    }));
     res.json({ data: result });
   })
 );
@@ -161,7 +224,69 @@ router.post(
       throw httpError(404, 'Radio station not found.');
     }
 
-    res.json({ data: enrichStationPayload(station, catalogMedia) });
+    const { userId, sessionKey } = resolveListenerIdentity(req);
+    void touchRadioPresence({ sessionKey, stationId: station._id, userId });
+    void AnalyticsEvent.create({
+      eventType: 'radio_tune',
+      userId,
+      stationId: station._id,
+      source: 'radio',
+    }).catch(() => {});
+
+    const liveListenersNow = await RadioListener.countDocuments({
+      stationId: station._id,
+      expiresAt: { $gt: new Date() },
+    }).catch(() => 0);
+
+    res.json({
+      data: {
+        ...enrichStationPayload(station, catalogMedia),
+        liveListenersNow,
+      },
+    });
+  })
+);
+
+// Public: Periodic live listener heartbeat while station is playing
+router.post(
+  '/stations/:id/heartbeat',
+  action(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      throw httpError(400, 'Invalid station ID.');
+    }
+    const stationId = new mongoose.Types.ObjectId(req.params.id);
+    const { userId, sessionKey } = resolveListenerIdentity(req);
+    await touchRadioPresence({ sessionKey, stationId, userId });
+
+    const elapsedSec = Math.min(60, Math.max(5, Math.round(Number(req.body?.seconds) || 25)));
+    void AnalyticsEvent.create({
+      eventType: 'radio_heartbeat',
+      userId,
+      stationId,
+      seconds: elapsedSec,
+      source: 'radio',
+    }).catch(() => {});
+
+    const liveListenersNow = await RadioListener.countDocuments({
+      stationId,
+      expiresAt: { $gt: new Date() },
+    }).catch(() => 0);
+
+    res.json({ data: { active: true, liveListenersNow } });
+  })
+);
+
+// Public: Clear live listener presence when paused or stopped
+router.post(
+  '/stations/:id/leave',
+  action(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      throw httpError(400, 'Invalid station ID.');
+    }
+    const stationId = new mongoose.Types.ObjectId(req.params.id);
+    const { sessionKey } = resolveListenerIdentity(req);
+    await RadioListener.deleteOne({ sessionKey, stationId }).catch(() => {});
+    res.json({ data: { active: false } });
   })
 );
 

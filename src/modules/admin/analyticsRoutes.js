@@ -7,9 +7,13 @@ import WatchingHistory from '../../models/WatchingHistory.js';
 import AnalyticsEvent from '../../models/AnalyticsEvent.js';
 import UserFollowArtist from '../../models/UserFollowArtist.js';
 import Favourite from '../../models/Favourite.js';
+import WatchLater from '../../models/WatchLater.js';
 import Download from '../../models/Download.js';
 import Playlist from '../../models/Playlist.js';
 import Order from '../../models/Order.js';
+import Product from '../../models/Products.js';
+import RadioStation from '../../models/RadioStation.js';
+import RadioListener from '../../models/RadioListener.js';
 import Payment from '../../models/Payment.js';
 import Coupon from '../../models/Coupon.js';
 import UserSubscription from '../../models/UserSubscription.js';
@@ -700,13 +704,13 @@ async function queryArtistsAnalytics({ search, sortBy = 'views', sortOrder = 'de
   }
 
   const artists = await ReleaseArtist.find(matchQuery)
-    .select('name bio profilePicture genres ownerId isActive media createdAt')
+    .select('name bio profilePicture genres ownerId isActive media socialLinks createdAt')
     .lean();
 
   const artistIds = artists.map((a) => a._id);
   const ownerIds = artists.map((a) => a.ownerId).filter(Boolean);
 
-  const [followerCounts, newFollowersWindow, allArtistMedia] = artistIds.length
+  const [followerCounts, newFollowersWindow, allArtistMedia, artistProducts] = artistIds.length
     ? await Promise.all([
         UserFollowArtist.aggregate([
           { $match: { artistId: { $in: artistIds }, isActive: true } },
@@ -725,31 +729,48 @@ async function queryArtistsAnalytics({ search, sortBy = 'views', sortOrder = 'de
             ...(ownerIds.length ? [{ uploadedBy: { $in: ownerIds } }] : []),
           ],
         })
-          .select('title type thumbnailUrl views likeCount dislikeCount sharesCount duration artist uploadedBy createdAt')
+          .select('title type thumbnailUrl views likeCount dislikeCount sharesCount duration artist uploadedBy isPublished visibility createdAt')
           .sort({ views: -1 })
           .lean(),
+        Product.find({ artist: { $in: artistIds } })
+          .select('_id artist name price isActive stock')
+          .lean(),
       ])
-    : [[], [], []];
+    : [[], [], [], []];
 
   const followerMap = new Map(followerCounts.map((f) => [String(f._id), f.count]));
   const newFollowerMap = new Map(newFollowersWindow.map((f) => [String(f._id), f.count]));
 
   const mediaIds = allArtistMedia.map((m) => m._id);
-  const [favAgg, dlAgg, progressAgg, eventAgg] = mediaIds.length
-    ? await Promise.all([
-        Favourite.aggregate([
+  const productIds = artistProducts.map((p) => p._id);
+
+  const [favAgg, wlAgg, dlAgg, progressAgg, eventAgg, merchAgg] = await Promise.all([
+    mediaIds.length
+      ? Favourite.aggregate([
           { $match: { mediaId: { $in: mediaIds } } },
           { $group: { _id: '$mediaId', count: { $sum: 1 } } },
-        ]),
-        Download.aggregate([
+        ])
+      : [],
+    mediaIds.length
+      ? WatchLater.aggregate([
+          { $match: { mediaId: { $in: mediaIds } } },
+          { $group: { _id: '$mediaId', count: { $sum: 1 } } },
+        ])
+      : [],
+    mediaIds.length
+      ? Download.aggregate([
           { $match: { mediaId: { $in: mediaIds }, isActive: true } },
           { $group: { _id: '$mediaId', count: { $sum: 1 } } },
-        ]),
-        PlaybackProgress.aggregate([
+        ])
+      : [],
+    mediaIds.length
+      ? PlaybackProgress.aggregate([
           { $match: { mediaId: { $in: mediaIds } } },
-          { $group: { _id: '$mediaId', watchSeconds: { $sum: '$position' } } },
-        ]),
-        AnalyticsEvent.aggregate([
+          { $group: { _id: '$mediaId', watchSeconds: { $sum: '$position' }, sessions: { $sum: 1 } } },
+        ])
+      : [],
+    mediaIds.length
+      ? AnalyticsEvent.aggregate([
           {
             $match: {
               mediaId: { $in: mediaIds },
@@ -761,16 +782,41 @@ async function queryArtistsAnalytics({ search, sortBy = 'views', sortOrder = 'de
               _id: '$mediaId',
               watchSeconds: { $sum: { $cond: [{ $eq: ['$eventType', 'watch_time'] }, '$seconds', 0] } },
               streams: { $sum: { $cond: [{ $eq: ['$eventType', 'play_start'] }, 1, 0] } },
+              qualifiedViews: { $sum: { $cond: [{ $eq: ['$eventType', 'view_qualified'] }, 1, 0] } },
+              completions: { $sum: { $cond: [{ $eq: ['$eventType', 'play_complete'] }, 1, 0] } },
+              uniqueListeners: { $addToSet: '$userId' },
             },
           },
-        ]),
-      ])
-    : [[], [], [], []];
+        ])
+      : [],
+    productIds.length
+      ? Order.aggregate([
+          {
+            $match: {
+              status: { $in: PAID_ORDER_STATUSES },
+              ...(currentStart ? { createdAt: { $gte: currentStart } } : {}),
+            },
+          },
+          { $unwind: '$items' },
+          { $match: { 'items.product': { $in: productIds } } },
+          {
+            $group: {
+              _id: '$items.product',
+              unitsSold: { $sum: '$items.quantity' },
+              revenueCents: { $sum: { $multiply: [{ $ifNull: ['$items.unitPriceCents', 0] }, '$items.quantity'] } },
+              orderIds: { $addToSet: '$_id' },
+            },
+          },
+        ])
+      : [],
+  ]);
 
   const favMap = new Map(favAgg.map((x) => [String(x._id), x.count]));
+  const wlMap = new Map(wlAgg.map((x) => [String(x._id), x.count]));
   const dlMap = new Map(dlAgg.map((x) => [String(x._id), x.count]));
-  const progMap = new Map(progressAgg.map((x) => [String(x._id), x.watchSeconds]));
+  const progMap = new Map(progressAgg.map((x) => [String(x._id), x]));
   const evMap = new Map(eventAgg.map((x) => [String(x._id), x]));
+  const merchMap = new Map(merchAgg.map((x) => [String(x._id), x]));
 
   const ownerToArtistId = new Map(
     artists.filter((a) => a.ownerId).map((a) => [String(a.ownerId), String(a._id)])
@@ -783,9 +829,17 @@ async function queryArtistsAnalytics({ search, sortBy = 'views', sortOrder = 'de
     mediaByArtist.get(artistKey).push(m);
   }
 
+  const productsByArtist = new Map();
+  for (const p of artistProducts) {
+    const aKey = String(p.artist);
+    if (!productsByArtist.has(aKey)) productsByArtist.set(aKey, []);
+    productsByArtist.get(aKey).push(p);
+  }
+
   const enriched = artists.map((artist) => {
     const key = String(artist._id);
     const artistMedia = mediaByArtist.get(key) || [];
+    const artistMerch = productsByArtist.get(key) || [];
     const followers = followerMap.get(key) || 0;
     const recentFollowers = newFollowerMap.get(key) || 0;
 
@@ -794,24 +848,59 @@ async function queryArtistsAnalytics({ search, sortBy = 'views', sortOrder = 'de
     let totalDislikes = 0;
     let totalShares = 0;
     let totalSaves = 0;
+    let totalWatchLater = 0;
     let totalDownloads = 0;
     let watchSec = 0;
     let windowStreams = 0;
+    let windowViews = 0;
+    let completionsCount = 0;
+    const uniqueListenerSet = new Set();
+    const breakdownByType = {
+      music: { count: 0, views: 0 },
+      movie: { count: 0, views: 0 },
+      podcast: { count: 0, views: 0 },
+    };
 
     for (const m of artistMedia) {
       const mKey = String(m._id);
+      const t = ['music', 'movie', 'podcast'].includes(m.type) ? m.type : 'music';
+      breakdownByType[t].count += 1;
+      breakdownByType[t].views += m.views || 0;
+
       totalViews += m.views || 0;
       totalLikes += m.likeCount || 0;
       totalDislikes += m.dislikeCount || 0;
       totalShares += m.sharesCount || 0;
       totalSaves += favMap.get(mKey) || 0;
+      totalWatchLater += wlMap.get(mKey) || 0;
       totalDownloads += dlMap.get(mKey) || 0;
       const ev = evMap.get(mKey);
+      const prog = progMap.get(mKey);
       windowStreams += ev?.streams || 0;
-      watchSec += ev?.watchSeconds > 0 ? ev.watchSeconds : windowKey === 'all' ? progMap.get(mKey) || 0 : 0;
+      windowViews += ev?.qualifiedViews || 0;
+      completionsCount += ev?.completions || 0;
+      watchSec += ev?.watchSeconds > 0 ? ev.watchSeconds : windowKey === 'all' ? prog?.watchSeconds || 0 : 0;
+      if (Array.isArray(ev?.uniqueListeners)) {
+        for (const uid of ev.uniqueListeners) {
+          if (uid) uniqueListenerSet.add(String(uid));
+        }
+      }
     }
 
+    let merchUnitsSold = 0;
+    let merchRevenueCents = 0;
+    const merchOrderIds = new Set();
+    for (const prod of artistMerch) {
+      const mStats = merchMap.get(String(prod._id));
+      if (!mStats) continue;
+      merchUnitsSold += mStats.unitsSold || 0;
+      merchRevenueCents += mStats.revenueCents || 0;
+      for (const oid of mStats.orderIds || []) merchOrderIds.add(String(oid));
+    }
+    const merchRevenue = Number((merchRevenueCents / 100).toFixed(2));
     const watchHours = Number((watchSec / 3600).toFixed(2));
+    const completionRate =
+      windowStreams > 0 ? Math.min(100, Math.round((completionsCount / windowStreams) * 100)) : null;
     const engagementScore = Math.round(totalViews + totalLikes * 3 + totalShares * 5 + totalSaves * 4 + followers * 10);
 
     return {
@@ -821,18 +910,30 @@ async function queryArtistsAnalytics({ search, sortBy = 'views', sortOrder = 'de
       profilePicture: artist.profilePicture,
       genres: artist.genres || [],
       isActive: artist.isActive,
+      createdAt: artist.createdAt,
       followersCount: followers,
       recentFollowers,
+      uniqueListeners: uniqueListenerSet.size,
       catalogCount: artistMedia.length,
+      breakdownByType,
       totalViews,
+      windowViews,
       windowStreams,
+      completionsCount,
+      completionRate,
       totalLikes,
+      totalDislikes,
       likeRatio: calcLikeRatio(totalLikes, totalDislikes),
       totalShares,
       totalSaves,
+      totalWatchLater,
       totalDownloads,
       watchHours,
       watchSeconds: Math.round(watchSec),
+      merchProductCount: artistMerch.length,
+      merchUnitsSold,
+      merchOrdersCount: merchOrderIds.size,
+      merchRevenue,
       engagementScore,
       topMedia: artistMedia.slice(0, 5).map((m) => ({
         _id: m._id,
@@ -852,6 +953,8 @@ async function queryArtistsAnalytics({ search, sortBy = 'views', sortOrder = 'de
     if (sortBy === 'catalog') return (a.catalogCount - b.catalogCount) * dir;
     if (sortBy === 'engagement') return (a.engagementScore - b.engagementScore) * dir;
     if (sortBy === 'watchHours') return (a.watchHours - b.watchHours) * dir;
+    if (sortBy === 'merchRevenue') return (a.merchRevenue - b.merchRevenue) * dir;
+    if (sortBy === 'downloads') return (a.totalDownloads - b.totalDownloads) * dir;
     if (sortBy === 'name') return a.name.localeCompare(b.name) * dir;
     return (a.totalViews - b.totalViews) * dir;
   });
@@ -863,12 +966,37 @@ async function queryArtistsAnalytics({ search, sortBy = 'views', sortOrder = 'de
   const summary = enriched.reduce(
     (acc, a) => {
       acc.totalFollowers += a.followersCount;
+      acc.totalRecentFollowers += a.recentFollowers;
       acc.totalCatalogItems += a.catalogCount;
       acc.totalViews += a.totalViews;
+      acc.totalWindowStreams += a.windowStreams;
+      acc.totalLikes += a.totalLikes;
+      acc.totalShares += a.totalShares;
+      acc.totalSaves += a.totalSaves;
+      acc.totalDownloads += a.totalDownloads;
+      acc.totalWatchSeconds += a.watchSeconds;
+      acc.totalMerchRevenue += a.merchRevenue;
+      acc.totalMerchUnits += a.merchUnitsSold;
       return acc;
     },
-    { totalArtists: totalCount, totalFollowers: 0, totalCatalogItems: 0, totalViews: 0 }
+    {
+      totalArtists: totalCount,
+      totalFollowers: 0,
+      totalRecentFollowers: 0,
+      totalCatalogItems: 0,
+      totalViews: 0,
+      totalWindowStreams: 0,
+      totalLikes: 0,
+      totalShares: 0,
+      totalSaves: 0,
+      totalDownloads: 0,
+      totalWatchSeconds: 0,
+      totalMerchRevenue: 0,
+      totalMerchUnits: 0,
+    }
   );
+  summary.totalWatchHours = Number((summary.totalWatchSeconds / 3600).toFixed(2));
+  summary.totalMerchRevenue = Number(summary.totalMerchRevenue.toFixed(2));
 
   return {
     window: windowKey,
@@ -905,70 +1033,353 @@ router.get('/artists', action(async (req, res) => {
  */
 router.get('/artists/:id', action(async (req, res) => {
   const artistId = id(req.params.id);
-  const artist = await ReleaseArtist.findById(artistId).lean();
+  const { windowKey, days, currentStart } = parseAnalyticsWindow(req.query.window || '28d');
+  const artist = await ReleaseArtist.findById(artistId)
+    .populate('ownerId', 'username firstName lastName email')
+    .lean();
   if (!artist) throw httpError(404, 'Artist not found.');
+
+  const ownerObj = artist.ownerId && typeof artist.ownerId === 'object' ? artist.ownerId : null;
+  const ownerObjectId = ownerObj?._id || artist.ownerId || null;
 
   const mediaMatch = {
     isDeleted: { $ne: true },
-    $or: [{ artist: artistId }, ...(artist.ownerId ? [{ uploadedBy: artist.ownerId }] : [])],
+    $or: [{ artist: artistId }, ...(ownerObjectId ? [{ uploadedBy: ownerObjectId }] : [])],
   };
 
-  const [followersCount, mediaItems] = await Promise.all([
+  const trendDays = Math.min(days || 30, 30);
+  const trendStart = new Date(Date.now() - trendDays * 24 * 60 * 60 * 1000);
+
+  const [followersCount, newFollowersWindow, mediaItems, artistProducts, followerTrendAgg] = await Promise.all([
     UserFollowArtist.countDocuments({ artistId, isActive: true }),
+    currentStart
+      ? UserFollowArtist.countDocuments({ artistId, isActive: true, followedAt: { $gte: currentStart } })
+      : UserFollowArtist.countDocuments({ artistId, isActive: true }),
     Media.find(mediaMatch)
-      .select('title type thumbnailUrl views likeCount dislikeCount sharesCount duration isPublished createdAt')
+      .select('title type thumbnailUrl views likeCount dislikeCount sharesCount duration isPublished visibility downloadEnabled isPremium genres createdAt')
       .sort({ views: -1 })
       .lean(),
+    Product.find({ artist: artistId })
+      .select('name category price stock images isActive createdAt')
+      .sort({ createdAt: -1 })
+      .lean(),
+    UserFollowArtist.aggregate([
+      { $match: { artistId, isActive: true, followedAt: { $gte: trendStart } } },
+      {
+        $group: {
+          _id: { $dateToString: { format: '%Y-%m-%d', date: '$followedAt' } },
+          count: { $sum: 1 },
+        },
+      },
+    ]),
   ]);
 
   const mediaIds = mediaItems.map((m) => m._id);
-  const fourteenDaysAgo = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000);
+  const productIds = artistProducts.map((p) => p._id);
 
-  const [trendAgg, progressAgg] = mediaIds.length
-    ? await Promise.all([
-        AnalyticsEvent.aggregate([
-          { $match: { mediaId: { $in: mediaIds }, createdAt: { $gte: fourteenDaysAgo } } },
+  const [
+    favAgg,
+    wlAgg,
+    dlAgg,
+    evPerMediaWindow,
+    progressDocs,
+    trendAgg,
+    merchOrderAgg,
+  ] = await Promise.all([
+    mediaIds.length
+      ? Favourite.aggregate([
+          { $match: { mediaId: { $in: mediaIds } } },
+          { $group: { _id: '$mediaId', count: { $sum: 1 } } },
+        ])
+      : [],
+    mediaIds.length
+      ? WatchLater.aggregate([
+          { $match: { mediaId: { $in: mediaIds } } },
+          { $group: { _id: '$mediaId', count: { $sum: 1 } } },
+        ])
+      : [],
+    mediaIds.length
+      ? Download.aggregate([
+          { $match: { mediaId: { $in: mediaIds }, isActive: true } },
+          { $group: { _id: '$mediaId', count: { $sum: 1 } } },
+        ])
+      : [],
+    mediaIds.length
+      ? AnalyticsEvent.aggregate([
+          {
+            $match: {
+              mediaId: { $in: mediaIds },
+              ...(currentStart ? { createdAt: { $gte: currentStart } } : {}),
+            },
+          },
+          {
+            $group: {
+              _id: '$mediaId',
+              streams: { $sum: { $cond: [{ $eq: ['$eventType', 'play_start'] }, 1, 0] } },
+              qualifiedViews: { $sum: { $cond: [{ $eq: ['$eventType', 'view_qualified'] }, 1, 0] } },
+              completions: { $sum: { $cond: [{ $eq: ['$eventType', 'play_complete'] }, 1, 0] } },
+              watchSeconds: { $sum: { $cond: [{ $eq: ['$eventType', 'watch_time'] }, '$seconds', 0] } },
+              downloads: { $sum: { $cond: [{ $eq: ['$eventType', 'download'] }, 1, 0] } },
+              uniqueListeners: { $addToSet: '$userId' },
+            },
+          },
+        ])
+      : [],
+    mediaIds.length
+      ? PlaybackProgress.find({ mediaId: { $in: mediaIds } }).select('mediaId position duration').lean()
+      : [],
+    mediaIds.length
+      ? AnalyticsEvent.aggregate([
+          { $match: { mediaId: { $in: mediaIds }, createdAt: { $gte: trendStart } } },
           {
             $group: {
               _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
               streams: { $sum: { $cond: [{ $eq: ['$eventType', 'play_start'] }, 1, 0] } },
+              views: { $sum: { $cond: [{ $eq: ['$eventType', 'view_qualified'] }, 1, 0] } },
               watchSeconds: { $sum: { $cond: [{ $eq: ['$eventType', 'watch_time'] }, '$seconds', 0] } },
+              downloads: { $sum: { $cond: [{ $eq: ['$eventType', 'download'] }, 1, 0] } },
+              likes: { $sum: { $cond: [{ $eq: ['$eventType', 'like'] }, 1, 0] } },
+              shares: { $sum: { $cond: [{ $eq: ['$eventType', 'share'] }, 1, 0] } },
             },
           },
-        ]),
-        PlaybackProgress.aggregate([
-          { $match: { mediaId: { $in: mediaIds } } },
-          { $group: { _id: null, totalWatchSeconds: { $sum: '$position' } } },
-        ]),
-      ])
-    : [[], []];
+        ])
+      : [],
+    productIds.length
+      ? Order.aggregate([
+          {
+            $match: {
+              status: { $in: PAID_ORDER_STATUSES },
+              ...(currentStart ? { createdAt: { $gte: currentStart } } : {}),
+            },
+          },
+          { $unwind: '$items' },
+          { $match: { 'items.product': { $in: productIds } } },
+          {
+            $group: {
+              _id: '$items.product',
+              unitsSold: { $sum: '$items.quantity' },
+              revenueCents: { $sum: { $multiply: [{ $ifNull: ['$items.unitPriceCents', 0] }, '$items.quantity'] } },
+              orderIds: { $addToSet: '$_id' },
+            },
+          },
+        ])
+      : [],
+  ]);
+
+  const favMap = new Map(favAgg.map((x) => [String(x._id), x.count]));
+  const wlMap = new Map(wlAgg.map((x) => [String(x._id), x.count]));
+  const dlMap = new Map(dlAgg.map((x) => [String(x._id), x.count]));
+  const evMap = new Map(evPerMediaWindow.map((x) => [String(x._id), x]));
+  const merchMap = new Map(merchOrderAgg.map((x) => [String(x._id), x]));
+
+  const mediaDurationMap = new Map(mediaItems.map((m) => [String(m._id), m.duration || 0]));
+  const progWatchByMedia = new Map();
+  let q1 = 0;
+  let q2 = 0;
+  let q3 = 0;
+  let q4 = 0;
+  let retentionSamples = 0;
+
+  for (const p of progressDocs) {
+    const mKey = String(p.mediaId);
+    progWatchByMedia.set(mKey, (progWatchByMedia.get(mKey) || 0) + (p.position || 0));
+    const dur = Number(p.duration) || mediaDurationMap.get(mKey) || 0;
+    if (dur > 0) {
+      retentionSamples += 1;
+      const pct = (p.position / dur) * 100;
+      if (pct < 25) q1 += 1;
+      else if (pct < 50) q2 += 1;
+      else if (pct < 75) q3 += 1;
+      else q4 += 1;
+    }
+  }
+
+  const retentionCurve =
+    retentionSamples > 0
+      ? [
+          { label: '0-25% (Intro)', percent: Math.round((q1 / retentionSamples) * 100), count: q1 },
+          { label: '25-50% (Body)', percent: Math.round((q2 / retentionSamples) * 100), count: q2 },
+          { label: '50-75% (Core)', percent: Math.round((q3 / retentionSamples) * 100), count: q3 },
+          { label: '75-100% (Completed)', percent: Math.round((q4 / retentionSamples) * 100), count: q4 },
+        ]
+      : [];
+
+  const uniqueListenerSet = new Set();
+  const breakdownByType = {
+    music: { count: 0, views: 0, streams: 0, likes: 0, shares: 0, watchSeconds: 0, watchHours: 0 },
+    movie: { count: 0, views: 0, streams: 0, likes: 0, shares: 0, watchSeconds: 0, watchHours: 0 },
+    podcast: { count: 0, views: 0, streams: 0, likes: 0, shares: 0, watchSeconds: 0, watchHours: 0 },
+  };
+
+  let totalViews = 0;
+  let windowViews = 0;
+  let windowStreams = 0;
+  let completionsCount = 0;
+  let totalLikes = 0;
+  let totalDislikes = 0;
+  let totalShares = 0;
+  let totalSaves = 0;
+  let totalWatchLater = 0;
+  let totalDownloads = 0;
+  let totalWatchSeconds = 0;
+
+  const detailedCatalog = mediaItems.map((m) => {
+    const mKey = String(m._id);
+    const ev = evMap.get(mKey);
+    const progSec = progWatchByMedia.get(mKey) || 0;
+    const wSec = Math.round(ev?.watchSeconds > 0 ? ev.watchSeconds : windowKey === 'all' ? progSec : 0);
+    const wHours = Number((wSec / 3600).toFixed(2));
+    const streams = ev?.streams || 0;
+    const qViews = ev?.qualifiedViews || 0;
+    const comps = ev?.completions || 0;
+    const saves = favMap.get(mKey) || 0;
+    const wl = wlMap.get(mKey) || 0;
+    const dls = dlMap.get(mKey) || 0;
+    const uListeners = Array.isArray(ev?.uniqueListeners) ? ev.uniqueListeners.filter(Boolean).length : 0;
+
+    if (Array.isArray(ev?.uniqueListeners)) {
+      for (const uid of ev.uniqueListeners) {
+        if (uid) uniqueListenerSet.add(String(uid));
+      }
+    }
+
+    const t = ['music', 'movie', 'podcast'].includes(m.type) ? m.type : 'music';
+    breakdownByType[t].count += 1;
+    breakdownByType[t].views += m.views || 0;
+    breakdownByType[t].streams += streams;
+    breakdownByType[t].likes += m.likeCount || 0;
+    breakdownByType[t].shares += m.sharesCount || 0;
+    breakdownByType[t].watchSeconds += wSec;
+
+    totalViews += m.views || 0;
+    windowViews += qViews;
+    windowStreams += streams;
+    completionsCount += comps;
+    totalLikes += m.likeCount || 0;
+    totalDislikes += m.dislikeCount || 0;
+    totalShares += m.sharesCount || 0;
+    totalSaves += saves;
+    totalWatchLater += wl;
+    totalDownloads += dls;
+    totalWatchSeconds += wSec;
+
+    return {
+      ...m,
+      windowStreams: streams,
+      windowViews: qViews,
+      uniqueListeners: uListeners,
+      watchSeconds: wSec,
+      watchHours: wHours,
+      completions: comps,
+      completionRate: streams > 0 ? Math.min(100, Math.round((comps / streams) * 100)) : null,
+      likeRatio: calcLikeRatio(m.likeCount || 0, m.dislikeCount || 0),
+      favouriteCount: saves,
+      watchLaterCount: wl,
+      downloadCount: dls,
+    };
+  });
+
+  for (const key of Object.keys(breakdownByType)) {
+    breakdownByType[key].watchHours = Number((breakdownByType[key].watchSeconds / 3600).toFixed(2));
+  }
+
+  let merchUnitsSold = 0;
+  let merchRevenueCents = 0;
+  const merchOrderIds = new Set();
+  const detailedMerch = artistProducts.map((prod) => {
+    const ms = merchMap.get(String(prod._id));
+    const units = ms?.unitsSold || 0;
+    const revCents = ms?.revenueCents || 0;
+    const ordersCount = ms?.orderIds?.length || 0;
+    merchUnitsSold += units;
+    merchRevenueCents += revCents;
+    for (const oid of ms?.orderIds || []) merchOrderIds.add(String(oid));
+    return {
+      _id: prod._id,
+      name: prod.name,
+      category: prod.category,
+      price: prod.price,
+      stock: prod.stock,
+      isActive: prod.isActive,
+      image: prod.images?.[0] || '',
+      unitsSold: units,
+      ordersCount,
+      revenue: Number((revCents / 100).toFixed(2)),
+    };
+  });
 
   const trendMap = new Map(trendAgg.map((t) => [t._id, t]));
-  const dailyTrend = buildContinuousDates(14).map(({ date, label }) => ({
+  const followerTrendMap = new Map(followerTrendAgg.map((f) => [f._id, f.count]));
+  const dailyTrend = buildContinuousDates(trendDays).map(({ date, label }) => ({
     date,
     label,
     streams: trendMap.get(date)?.streams || 0,
-    watchHours: Number(((trendMap.get(date)?.watchSeconds || 0) / 3600).toFixed(2)),
+    views: trendMap.get(date)?.views || 0,
     watchSeconds: Math.round(trendMap.get(date)?.watchSeconds || 0),
+    watchHours: Number(((trendMap.get(date)?.watchSeconds || 0) / 3600).toFixed(2)),
+    downloads: trendMap.get(date)?.downloads || 0,
+    likes: trendMap.get(date)?.likes || 0,
+    shares: trendMap.get(date)?.shares || 0,
+    newFollowers: followerTrendMap.get(date) || 0,
   }));
+
+  const merchRevenue = Number((merchRevenueCents / 100).toFixed(2));
+  const avgWatchSecondsPerStream =
+    windowStreams > 0 ? Math.round(totalWatchSeconds / windowStreams) : 0;
+  const completionRate =
+    windowStreams > 0 ? Math.min(100, Math.round((completionsCount / windowStreams) * 100)) : null;
+
+  const ownerFullName = [ownerObj?.firstName, ownerObj?.lastName].filter(Boolean).join(' ').trim();
 
   res.json({
     data: {
+      window: windowKey,
       artist: {
         _id: artist._id,
         name: artist.name,
         bio: artist.bio,
         profilePicture: artist.profilePicture,
         genres: artist.genres || [],
+        isActive: artist.isActive,
+        createdAt: artist.createdAt,
+        socialLinks: artist.socialLinks || {},
+        tourDatesCount: Array.isArray(artist.tourDates) ? artist.tourDates.length : 0,
+        communityPostsCount: Array.isArray(artist.communityPosts) ? artist.communityPosts.length : 0,
+        ownerAccount: ownerObj
+          ? {
+              username: ownerObj.username,
+              email: ownerObj.email,
+              name: ownerFullName || ownerObj.username,
+            }
+          : null,
         followersCount,
-        catalogCount: mediaItems.length,
-        totalViews: mediaItems.reduce((s, m) => s + (m.views || 0), 0),
-        totalLikes: mediaItems.reduce((s, m) => s + (m.likeCount || 0), 0),
-        totalShares: mediaItems.reduce((s, m) => s + (m.sharesCount || 0), 0),
-        watchHours: Number(((progressAgg[0]?.totalWatchSeconds || 0) / 3600).toFixed(2)),
-        watchSeconds: Math.round(progressAgg[0]?.totalWatchSeconds || 0),
+        newFollowersWindow,
+        uniqueListeners: uniqueListenerSet.size,
+        catalogCount: detailedCatalog.length,
+        totalViews,
+        windowViews,
+        windowStreams,
+        completionsCount,
+        completionRate,
+        avgWatchSecondsPerStream,
+        totalLikes,
+        totalDislikes,
+        likeRatio: calcLikeRatio(totalLikes, totalDislikes),
+        totalShares,
+        totalSaves,
+        totalWatchLater,
+        totalDownloads,
+        watchHours: Number((totalWatchSeconds / 3600).toFixed(2)),
+        watchSeconds: Math.round(totalWatchSeconds),
+        merchProductCount: detailedMerch.length,
+        merchUnitsSold,
+        merchOrdersCount: merchOrderIds.size,
+        merchRevenue,
       },
-      catalog: mediaItems,
+      breakdownByType,
+      retentionCurve,
+      catalog: detailedCatalog,
+      merchandise: detailedMerch,
       dailyTrend,
     },
   });
@@ -1548,6 +1959,170 @@ router.get('/commerce', action(async (req, res) => {
 }));
 
 /**
+ * GET /api/v1/admin/analytics/radio?window=...
+ */
+router.get('/radio', action(async (req, res) => {
+  const { windowKey, days, currentStart } = parseAnalyticsWindow(req.query.window || '28d');
+  const now = new Date();
+  const trendDays = Math.min(days || 30, 30);
+  const trendStart = new Date(Date.now() - trendDays * 24 * 60 * 60 * 1000);
+
+  const [stations, liveCountsAgg, windowRadioAgg, uniqueRadioUsers, dailyRadioAgg] = await Promise.all([
+    RadioStation.find().sort({ order: 1, createdAt: 1 }).lean(),
+    RadioListener.aggregate([
+      { $match: { expiresAt: { $gt: now } } },
+      { $group: { _id: '$stationId', count: { $sum: 1 } } },
+    ]),
+    AnalyticsEvent.aggregate([
+      {
+        $match: {
+          stationId: { $ne: null },
+          eventType: { $in: ['radio_tune', 'radio_heartbeat'] },
+          ...(currentStart ? { createdAt: { $gte: currentStart } } : {}),
+        },
+      },
+      {
+        $group: {
+          _id: '$stationId',
+          tunesWindow: { $sum: { $cond: [{ $eq: ['$eventType', 'radio_tune'] }, 1, 0] } },
+          listeningSeconds: { $sum: { $cond: [{ $eq: ['$eventType', 'radio_heartbeat'] }, '$seconds', 0] } },
+          uniqueListeners: { $addToSet: '$userId' },
+        },
+      },
+    ]),
+    AnalyticsEvent.distinct('userId', {
+      stationId: { $ne: null },
+      userId: { $ne: null },
+      eventType: { $in: ['radio_tune', 'radio_heartbeat'] },
+      ...(currentStart ? { createdAt: { $gte: currentStart } } : {}),
+    }),
+    AnalyticsEvent.aggregate([
+      {
+        $match: {
+          stationId: { $ne: null },
+          eventType: { $in: ['radio_tune', 'radio_heartbeat'] },
+          createdAt: { $gte: trendStart },
+        },
+      },
+      {
+        $group: {
+          _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
+          tunes: { $sum: { $cond: [{ $eq: ['$eventType', 'radio_tune'] }, 1, 0] } },
+          listeningSeconds: { $sum: { $cond: [{ $eq: ['$eventType', 'radio_heartbeat'] }, '$seconds', 0] } },
+        },
+      },
+    ]),
+  ]);
+
+  const liveMap = new Map(liveCountsAgg.map((r) => [String(r._id), r.count || 0]));
+  const windowMap = new Map(windowRadioAgg.map((r) => [String(r._id), r]));
+
+  const totalLiveNow = stations.reduce((s, st) => s + (liveMap.get(String(st._id)) || 0), 0);
+  const totalTunesWindow = stations.reduce(
+    (s, st) => s + (windowMap.get(String(st._id))?.tunesWindow || 0),
+    0
+  );
+  const totalTunesAllTime = stations.reduce((s, st) => s + (st.tuneCount || 0), 0);
+  const totalListeningSeconds = stations.reduce(
+    (s, st) => s + (windowMap.get(String(st._id))?.listeningSeconds || 0),
+    0
+  );
+
+  const shareBaseTunes = totalTunesWindow > 0 ? totalTunesWindow : totalTunesAllTime;
+
+  const stationRows = stations
+    .map((st) => {
+      const idStr = String(st._id);
+      const liveNow = liveMap.get(idStr) || 0;
+      const winStats = windowMap.get(idStr);
+      const tunesWindow = winStats?.tunesWindow || 0;
+      const listeningSec = Math.round(winStats?.listeningSeconds || 0);
+      const uniqueCount = Array.isArray(winStats?.uniqueListeners)
+        ? winStats.uniqueListeners.filter(Boolean).length
+        : 0;
+      const tunesForShare = totalTunesWindow > 0 ? tunesWindow : st.tuneCount || 0;
+      const resolvedMode =
+        st.playbackMode === 'stream' && st.streamUrl
+          ? 'stream'
+          : st.playbackMode === 'catalog'
+          ? 'catalog'
+          : st.streamUrl
+          ? 'stream'
+          : 'catalog';
+
+      return {
+        _id: st._id,
+        name: st.name,
+        frequency: st.frequency,
+        genre: st.genre,
+        badge: st.badge,
+        color: st.color,
+        coverImage: st.coverImage,
+        isActive: st.isActive,
+        isPremium: Boolean(st.isPremium),
+        resolvedMode,
+        isLiveStream: resolvedMode === 'stream',
+        displayedListeners: st.listeners || '',
+        trackCount: Array.isArray(st.curatedMediaIds) ? st.curatedMediaIds.length : 0,
+        liveListenersNow: liveNow,
+        tunesWindow,
+        totalTunesAllTime: st.tuneCount || 0,
+        uniqueListeners: uniqueCount,
+        listeningSeconds: listeningSec,
+        listeningHours: Number((listeningSec / 3600).toFixed(2)),
+        shareOfLivePercent:
+          totalLiveNow > 0 ? Number(((liveNow / totalLiveNow) * 100).toFixed(1)) : 0,
+        shareOfTunesPercent:
+          shareBaseTunes > 0 ? Number(((tunesForShare / shareBaseTunes) * 100).toFixed(1)) : 0,
+      };
+    })
+    .sort((a, b) => {
+      if (b.liveListenersNow !== a.liveListenersNow) return b.liveListenersNow - a.liveListenersNow;
+      if (b.tunesWindow !== a.tunesWindow) return b.tunesWindow - a.tunesWindow;
+      return b.totalTunesAllTime - a.totalTunesAllTime;
+    });
+
+  const mostPopularStation =
+    [...stationRows].sort((a, b) => {
+      if (b.tunesWindow !== a.tunesWindow) return b.tunesWindow - a.tunesWindow;
+      if (b.listeningSeconds !== a.listeningSeconds) return b.listeningSeconds - a.listeningSeconds;
+      return b.totalTunesAllTime - a.totalTunesAllTime;
+    })[0] || null;
+
+  const topLiveStation =
+    stationRows.find((s) => s.liveListenersNow > 0) || null;
+
+  const dailyMap = new Map(dailyRadioAgg.map((d) => [d._id, d]));
+  const dailyTrend = buildContinuousDates(trendDays).map(({ date, label }) => ({
+    date,
+    label,
+    tunes: dailyMap.get(date)?.tunes || 0,
+    listeningMinutes: Math.round((dailyMap.get(date)?.listeningSeconds || 0) / 60),
+    listeningSeconds: Math.round(dailyMap.get(date)?.listeningSeconds || 0),
+  }));
+
+  res.json({
+    data: {
+      window: windowKey,
+      summary: {
+        totalStations: stations.length,
+        activeStations: stations.filter((s) => s.isActive).length,
+        liveListenersNow: totalLiveNow,
+        totalTunesWindow,
+        totalTunesAllTime,
+        uniqueListenersWindow: uniqueRadioUsers.length,
+        listeningSecondsWindow: Math.round(totalListeningSeconds),
+        listeningHoursWindow: Number((totalListeningSeconds / 3600).toFixed(2)),
+        topLiveStation,
+        mostPopularStation,
+      },
+      stations: stationRows,
+      dailyTrend,
+    },
+  });
+}));
+
+/**
  * GET /api/v1/admin/analytics/export?scope=media|artists&window=...
  */
 router.get('/export', action(async (req, res) => {
@@ -1571,15 +2146,22 @@ router.get('/export', action(async (req, res) => {
       'Name',
       'Followers',
       'Recent Followers',
+      'Unique Listeners',
       'Catalog Size',
       'Total Views',
       'Window Streams',
+      'Completion %',
       'Watch Hours',
       'Likes',
+      'Dislikes',
       'Like Ratio %',
       'Shares',
       'Saves',
+      'Watchlist',
       'Downloads',
+      'Merch Products',
+      'Merch Units',
+      'Merch Revenue',
       'Engagement Score',
     ];
     rows = result.allArtists.map((a) => [
@@ -1587,15 +2169,22 @@ router.get('/export', action(async (req, res) => {
       a.name,
       a.followersCount,
       a.recentFollowers,
+      a.uniqueListeners || 0,
       a.catalogCount,
       a.totalViews,
       a.windowStreams,
+      a.completionRate === null ? 'N/A' : `${a.completionRate}%`,
       a.watchHours,
       a.totalLikes,
+      a.totalDislikes || 0,
       a.likeRatio === null ? 'N/A' : `${a.likeRatio}%`,
       a.totalShares,
       a.totalSaves,
+      a.totalWatchLater || 0,
       a.totalDownloads,
+      a.merchProductCount || 0,
+      a.merchUnitsSold || 0,
+      a.merchRevenue || 0,
       a.engagementScore,
     ]);
   } else {

@@ -10,6 +10,7 @@ import {
 } from '../src/modules/admin/analyticsHelpers.js';
 import {
   computeWatchDelta,
+  filterContinueWatchingRows,
   hasQualifiedView,
   isCompletedPosition,
 } from '../src/modules/analytics/eventTracker.js';
@@ -55,6 +56,22 @@ test('hasQualifiedView and isCompletedPosition enforce genuine thresholds', () =
   assert.equal(isCompletedPosition(150, 200), false);
   assert.equal(isCompletedPosition(180, 200), true);
   assert.equal(isCompletedPosition(10, 0), false);
+});
+
+test('filterContinueWatchingRows hides completed, near-end, and unpopulated rows by default', () => {
+  const rows = [
+    { mediaId: { _id: '1', duration: 200 }, position: 90, duration: 200 },
+    { mediaId: { _id: '2', duration: 200 }, position: 195, duration: 200 },
+    { mediaId: { _id: '3', duration: 200 }, position: 180, duration: 200 },
+    { mediaId: { _id: '4', duration: 200 }, position: 2, duration: 200 },
+    { mediaId: null, position: 50, duration: 200 },
+  ];
+
+  const filtered = filterContinueWatchingRows(rows);
+  assert.deepEqual(filtered.map((r) => r.mediaId._id), ['1']);
+
+  const allHistory = filterContinueWatchingRows(rows, { includeCompleted: true });
+  assert.deepEqual(allHistory.map((r) => r.mediaId._id), ['1', '2', '3', '4']);
 });
 
 test('buildContinuousDates, escapeRegex, and sanitizeCsvCell protect outputs', () => {

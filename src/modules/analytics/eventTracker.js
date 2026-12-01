@@ -45,6 +45,22 @@ export function isCompletedPosition(position, duration) {
   return position >= duration * 0.9;
 }
 
+/**
+ * Filters progress entries to public media items that remain in progress for Continue Watching.
+ */
+export function filterContinueWatchingRows(rows = [], { includeCompleted = false } = {}) {
+  return rows.filter((row) => {
+    const media = row?.mediaId;
+    if (!media || !(media._id || media.id)) return false;
+    if (includeCompleted) return true;
+    const position = Number(row?.position) || 0;
+    const duration = Number(row?.duration) || Number(media?.duration) || 0;
+    if (duration <= 0 || position < 3) return false;
+    if (isCompletedPosition(position, duration) || duration - position <= 10) return false;
+    return true;
+  });
+}
+
 export async function logAnalyticsEvent(payload) {
   try {
     await AnalyticsEvent.create(payload);

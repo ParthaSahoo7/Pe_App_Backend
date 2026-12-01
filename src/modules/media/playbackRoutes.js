@@ -11,7 +11,7 @@ import { getEntitlements } from '../subscription/entitlementService.js';
 import Progress from '../../models/PlaybackProgress.js';
 import { httpError } from '../../utils/security.js';
 import HeroBanner from '../../models/HeroBanner.js';
-import { recordProgressTelemetry } from '../analytics/eventTracker.js';
+import { filterContinueWatchingRows, recordProgressTelemetry } from '../analytics/eventTracker.js';
 const router = express.Router();
 router.use(['/me/entitlements', '/playback-sessions', '/download-grants', '/download-options', '/playback-progress', '/continue-watching'], authorizeUser);
 const action = fn => (req, res, next) => Promise.resolve(fn(req, res)).catch(next);
@@ -48,7 +48,15 @@ router.get('/playback-progress/:mediaId', action(async (req, res) => {
  if((await Preferences.findOne({userId:req.user.userId}).lean())?.saveHistory===false)return res.json({data:null});
  res.json({data:await Progress.findOne({userId:req.user.userId,mediaId}).select('position duration updatedAt -_id').lean()});
 }));
-router.get('/continue-watching', action(async (req, res) => res.json({ data: await Progress.find({ userId: req.user.userId }).sort({ updatedAt: -1 }).limit(20).populate({path:'mediaId',select:'title type thumbnailUrl duration isPublished isActive',match:publicMedia()}).lean() })));
+router.get('/continue-watching', action(async (req, res) => {
+  const includeCompleted = req.query.includeCompleted === 'true';
+  const rows = await Progress.find({ userId: req.user.userId })
+    .sort({ updatedAt: -1 })
+    .limit(50)
+    .populate({ path: 'mediaId', select: 'title type thumbnailUrl duration isPublished isActive', match: publicMedia() })
+    .lean();
+  res.json({ data: filterContinueWatchingRows(rows, { includeCompleted }).slice(0, 20) });
+}));
 router.get('/billboards', action(async (req, res) => {
   const banners = await HeroBanner.find({ isActive: true })
     .sort({ order: 1, createdAt: -1 })
