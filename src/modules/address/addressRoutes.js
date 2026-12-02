@@ -7,6 +7,7 @@ const router = express.Router();
 router.post(
   "/",
   [
+    check("name").optional().isString().trim(),
     check("street", "Street is required").notEmpty(),
     check("city", "City is required").notEmpty(),
     check("state", "State is required")
@@ -53,6 +54,7 @@ router.put(
       .withMessage("Invalid phone number format"),
     check("street2").optional().isString(),
     check("landmark").optional().isString(),
+    check("name").optional().isString().trim(),
     check("deliveryInstructions").optional().isString(),
     check("isDefault").optional().isBoolean(),
   ],

@@ -89,7 +89,13 @@ const createPayment = async ({ userId, orderId }) => {
 
 const initiateMerchandisePayment = async (userId, data) => {
   const { payment, clientSecret } = await createPayment({ userId, orderId: data.orderId });
-  return { paymentId: payment._id, orderId: data.orderId, clientSecret };
+  const publishableKey = (process.env.STRIPE_PUBLISHABLE_KEY || '').trim();
+  return {
+    paymentId: payment._id,
+    orderId: data.orderId,
+    clientSecret,
+    ...(publishableKey.startsWith('pk_') ? { publishableKey } : {}),
+  };
 };
 
 const confirmMerchandisePayment = async (userId, orderId) => {

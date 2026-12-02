@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 const { Schema } = mongoose;
 
 const AddressSchema = new Schema({
+  name: { type: String, trim: true, default: '' }, // Recipient / address label
   street: { type: String, required: true },        // "123 Main St"
   street2: { type: String },                       // "Apt 4B", optional
   landmark: { type: String },                      // "Near Central Park", optional
