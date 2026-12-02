@@ -47,6 +47,7 @@ import responseLogger from './middlewares/responseLogger.middleware.js';
 console.log('🚀 Loading app.js');
 
 const app = express();
+app.set('trust proxy', 1);
 
 // Security middlewares
 app.use(helmet());
@@ -76,6 +77,14 @@ app.use(catalogProjection);
 import radioRoutes from './modules/radio/radioRoutes.js';
 import notificationRoutes from './modules/notification/notificationRoutes.js';
 import profileRoutes from './modules/profile/profileRoutes.js';
+import shareRoutes from './modules/share/shareRoutes.js';
+import wellKnownRoutes from './modules/share/wellKnownRoutes.js';
+
+// Android App Links & iOS Universal Links verification manifests
+app.use('/.well-known', wellKnownRoutes);
+
+// Public share link preview pages (Open Graph for WhatsApp / Instagram / social crawlers)
+app.use('/share', shareRoutes);
 
 // Routes
 app.use('/api/v1/push',pushRoutes);
