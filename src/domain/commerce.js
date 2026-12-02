@@ -78,3 +78,26 @@ export function calculateCouponDiscountCents(coupon, subtotalCents) {
   }
   return Math.max(0, Math.min(discountCents, subtotalCents));
 }
+
+/**
+ * Returns true if a coupon should appear in the public storefront "See All Coupons" list.
+ * Private coupons remain redeemable when entered manually by code, but are hidden here.
+ */
+export function isPublicRedeemableCoupon(coupon, now = new Date()) {
+  if (!coupon || coupon.isActive === false) return false;
+  if (coupon.visibility === 'private') return false;
+  if (coupon.expiresAt) {
+    const expiresTime = new Date(coupon.expiresAt).getTime();
+    if (Number.isFinite(expiresTime) && expiresTime <= now.getTime()) {
+      return false;
+    }
+  }
+  if (
+    typeof coupon.usageLimit === 'number' &&
+    coupon.usageLimit > 0 &&
+    (Number(coupon.usedCount) || 0) >= coupon.usageLimit
+  ) {
+    return false;
+  }
+  return true;
+}

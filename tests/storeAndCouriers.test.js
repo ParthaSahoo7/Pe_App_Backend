@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   calculateCouponDiscountCents,
+  isPublicRedeemableCoupon,
   orderLines,
   resolveProductStock,
   resolveVariantKey,
@@ -13,6 +14,10 @@ import {
   normalizeExternalOrderStatus,
   sanitizeCourierEndpointUrl,
 } from '../src/modules/store/courierService.js';
+import {
+  computeFlatTaxCents,
+  computeShippingFromSettings,
+} from '../src/modules/store/taxService.js';
 
 test('commerce resolves variant-specific stock and keeps default orderLines shape intact', () => {
   const simpleProduct = { _id: 'p1', name: 'Tour Tee', price: 29.99, stock: 5 };
@@ -87,4 +92,67 @@ test('buildCarrierTrackingUrl, sanitizeCourierEndpointUrl, and normalizeExternal
   assert.equal(normalizeExternalOrderStatus('Out For Delivery'), 'out_for_delivery');
   assert.equal(normalizeExternalOrderStatus('label_created'), 'processing');
   assert.equal(normalizeExternalOrderStatus('in_transit'), 'shipped');
+});
+
+test('computeShippingFromSettings and computeFlatTaxCents obey admin enable toggles, labels, and thresholds', () => {
+  assert.deepEqual(
+    computeShippingFromSettings(5000, {
+      shippingEnabled: false,
+      shippingLabel: 'US Standard Shipping',
+      shippingFlatRateCents: 750,
+    }),
+    {
+      shippingEnabled: false,
+      shippingLabel: 'US Standard Shipping',
+      shippingCents: 0,
+      freeShippingApplied: false,
+      freeShippingThresholdCents: 0,
+    }
+  );
+
+  assert.equal(
+    computeShippingFromSettings(8000, {
+      shippingEnabled: true,
+      shippingFlatRateCents: 750,
+      freeShippingThresholdCents: 7500,
+    }).freeShippingApplied,
+    true
+  );
+
+  assert.equal(computeFlatTaxCents(5000, { taxEnabled: false, taxRatePercent: 8.25 }), 0);
+  assert.equal(computeFlatTaxCents(5000, { taxEnabled: true, taxRatePercent: 8.25 }), 413);
+});
+
+test('isPublicRedeemableCoupon hides private, expired, disabled, and exhausted coupons while allowing legacy public defaults', () => {
+  const now = new Date('2026-12-02T12:00:00Z');
+  assert.equal(
+    isPublicRedeemableCoupon({ code: 'PUBLIC10', isActive: true, visibility: 'public' }, now),
+    true
+  );
+  assert.equal(
+    isPublicRedeemableCoupon({ code: 'LEGACY10', isActive: true }, now),
+    true
+  );
+  assert.equal(
+    isPublicRedeemableCoupon({ code: 'SECRET50', isActive: true, visibility: 'private' }, now),
+    false
+  );
+  assert.equal(
+    isPublicRedeemableCoupon({ code: 'OFF20', isActive: false, visibility: 'public' }, now),
+    false
+  );
+  assert.equal(
+    isPublicRedeemableCoupon(
+      { code: 'OLD', isActive: true, visibility: 'public', expiresAt: '2026-12-01T00:00:00Z' },
+      now
+    ),
+    false
+  );
+  assert.equal(
+    isPublicRedeemableCoupon(
+      { code: 'MAXED', isActive: true, visibility: 'public', usageLimit: 5, usedCount: 5 },
+      now
+    ),
+    false
+  );
 });

@@ -37,6 +37,8 @@ import Order from '../../models/Order.js';
 import Payment from '../../models/Payment.js';
 import Coupon from '../../models/Coupon.js';
 import CourierIntegration from '../../models/CourierIntegration.js';
+import StoreSettings from '../../models/StoreSettings.js';
+import { loadStoreSettings } from '../store/taxService.js';
 import {
   buildCarrierTrackingUrl,
   dispatchViaCourier,
@@ -2188,7 +2190,11 @@ router.post('/coupons', action(async (req, res) => {
     'usageLimit',
     'expiresAt',
     'isActive',
+    'visibility',
   ]);
+  if (patch.visibility !== undefined && !['public', 'private'].includes(patch.visibility)) {
+    throw httpError(400, 'VALIDATION_ERROR', 'visibility must be either "public" or "private"');
+  }
   if (!patch.code || typeof patch.code !== 'string' || !patch.code.trim()) {
     throw httpError(400, 'Coupon code is required.');
   }
@@ -2219,7 +2225,11 @@ router.patch('/coupons/:id', action(async (req, res) => {
     'usageLimit',
     'expiresAt',
     'isActive',
+    'visibility',
   ]);
+  if (patch.visibility !== undefined && !['public', 'private'].includes(patch.visibility)) {
+    throw httpError(400, 'VALIDATION_ERROR', 'visibility must be either "public" or "private"');
+  }
   if (patch.code) {
     patch.code = patch.code.toUpperCase().trim();
     const clash = await Coupon.findOne({ code: patch.code, _id: { $ne: couponId } });
@@ -2375,6 +2385,83 @@ router.delete('/couriers/:providerKey', action(async (req, res) => {
   }
   await CourierIntegration.deleteOne({ _id: existing._id });
   res.json({ data: { deleted: true, providerKey } });
+}));
+
+// Admin-controlled Store Shipping & Sales Tax Settings
+router.get('/store-settings', action(async (_req, res) => {
+  const settings = await loadStoreSettings();
+  res.json({ data: settings });
+}));
+
+router.put('/store-settings', action(async (req, res) => {
+  const current = await loadStoreSettings();
+  const {
+    shippingEnabled,
+    shippingLabel,
+    shippingFlatRateCents,
+    freeShippingThresholdCents,
+    taxEnabled,
+    taxLabel,
+    taxMode,
+    taxRatePercent,
+  } = req.body;
+
+  const patch = {};
+  if (shippingEnabled !== undefined) patch.shippingEnabled = Boolean(shippingEnabled);
+  if (shippingLabel !== undefined) {
+    const clean = String(shippingLabel).trim().slice(0, 80);
+    if (!clean) throw httpError(400, 'Shipping label cannot be empty.');
+    patch.shippingLabel = clean;
+  }
+  if (shippingFlatRateCents !== undefined) {
+    const centsVal = Math.round(Number(shippingFlatRateCents));
+    if (!Number.isFinite(centsVal) || centsVal < 0 || centsVal > 1_000_000) {
+      throw httpError(400, 'Invalid shipping flat rate.');
+    }
+    patch.shippingFlatRateCents = centsVal;
+  }
+  if (freeShippingThresholdCents !== undefined) {
+    const thresholdVal = Math.round(Number(freeShippingThresholdCents));
+    if (!Number.isFinite(thresholdVal) || thresholdVal < 0 || thresholdVal > 10_000_000) {
+      throw httpError(400, 'Invalid free shipping threshold.');
+    }
+    patch.freeShippingThresholdCents = thresholdVal;
+  }
+  if (taxEnabled !== undefined) patch.taxEnabled = Boolean(taxEnabled);
+  if (taxLabel !== undefined) {
+    const cleanTax = String(taxLabel).trim().slice(0, 80);
+    if (!cleanTax) throw httpError(400, 'Tax label cannot be empty.');
+    patch.taxLabel = cleanTax;
+  }
+  if (taxMode !== undefined) {
+    if (!['stripe_tax', 'flat_rate'].includes(taxMode)) {
+      throw httpError(400, 'Tax mode must be stripe_tax or flat_rate.');
+    }
+    patch.taxMode = taxMode;
+  }
+  if (taxRatePercent !== undefined) {
+    const rateVal = Number(taxRatePercent);
+    if (!Number.isFinite(rateVal) || rateVal < 0 || rateVal > 50) {
+      throw httpError(400, 'Tax rate must be between 0% and 50%.');
+    }
+    patch.taxRatePercent = Number(rateVal.toFixed(3));
+  }
+
+  const updated = await audited(
+    req,
+    'store_settings.update',
+    current._id || new mongoose.Types.ObjectId(),
+    Object.keys(patch),
+    async (session) => {
+      return StoreSettings.findOneAndUpdate(
+        { key: 'default' },
+        { $set: patch },
+        { upsert: true, new: true, runValidators: true, session }
+      );
+    }
+  );
+
+  res.json({ data: updated });
 }));
 
 export default router;

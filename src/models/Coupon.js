@@ -9,6 +9,7 @@ const CouponSchema = new Schema({
   minOrderAmount: { type: Number, default: 0 },
   maxDiscountAmount: { type: Number, default: 0 },
   isActive: { type: Boolean, default: true },
+  visibility: { type: String, enum: ['public', 'private'], default: 'public', index: true },
   usageLimit: { type: Number, default: 1000 },
   usedCount: { type: Number, default: 0 },
   expiresAt: { type: Date, default: null },

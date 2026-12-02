@@ -17,6 +17,7 @@ import {
   orderLines,
   resolveProductStock,
   calculateCouponDiscountCents,
+  isPublicRedeemableCoupon,
 } from '../../domain/commerce.js';
 import {
   buildCarrierTrackingUrl,
@@ -231,29 +232,25 @@ const quoteCart = async (user, { addressId, couponCode } = {}) => {
       (await Address.findOne({ user, isDeleted: false }).lean());
   }
 
-  const envShipping = Number(process.env.US_SHIPPING_CENTS);
-  const defaultShippingCents =
-    Number.isInteger(envShipping) && envShipping >= 0 ? envShipping : 500;
-  let shippingCents = defaultShippingCents;
-  let taxCents = Math.round(Math.max(0, subtotalCents - discountCents) * 0.075);
+  const { quoteOrder } = await import('./taxService.js');
+  const quoted = await quoteOrder(items, address, { discountCents });
 
-  if (address && ['USA', 'US'].includes(String(address.country || '').toUpperCase())) {
-    try {
-      const { quoteOrder } = await import('./taxService.js');
-      const quoted = await quoteOrder(items, address);
-      shippingCents = quoted.shippingCents;
-      taxCents = quoted.taxCents;
-    } catch {
-      // keep standard estimate fallback
-    }
-  }
-
-  const totalCents = Math.max(0, subtotalCents - discountCents + taxCents + shippingCents);
+  const totalCents = Math.max(
+    0,
+    subtotalCents - discountCents + quoted.taxCents + quoted.shippingCents
+  );
   return {
     subtotalCents,
     discountCents,
-    shippingCents,
-    taxCents,
+    shippingEnabled: quoted.shippingEnabled,
+    shippingLabel: quoted.shippingLabel,
+    shippingCents: quoted.shippingCents,
+    freeShippingApplied: quoted.freeShippingApplied,
+    freeShippingThresholdCents: quoted.freeShippingThresholdCents,
+    taxEnabled: quoted.taxEnabled,
+    taxLabel: quoted.taxLabel,
+    taxRatePercent: quoted.taxRatePercent,
+    taxCents: quoted.taxCents,
     totalCents,
     totalAmount: Number((totalCents / 100).toFixed(2)),
     appliedCoupon: appliedCouponCode,
@@ -313,7 +310,15 @@ const checkout = async (user, { addressId, checkoutKey, couponCode }) => {
 
       // A server-side quote provider must be configured; client-supplied tax/shipping are never trusted.
       const { quoteOrder } = await import('./taxService.js');
-      const { taxCents, shippingCents, calculationId } = await quoteOrder(items, address);
+      const {
+        taxCents,
+        taxEnabled,
+        taxLabel,
+        shippingCents,
+        shippingEnabled,
+        shippingLabel,
+        calculationId,
+      } = await quoteOrder(items, address, { discountCents });
       const totalAmount = Math.max(0, (subtotalCents - discountCents + taxCents + shippingCents) / 100);
       const [created] = await Order.create(
         [
@@ -325,7 +330,11 @@ const checkout = async (user, { addressId, checkoutKey, couponCode }) => {
             discountCents,
             couponCode: appliedCouponCode,
             taxCents,
+            taxEnabled,
+            taxLabel,
             shippingCents,
+            shippingEnabled,
+            shippingLabel,
             taxCalculationId: calculationId,
             totalAmount,
             addressSnapshot: address,
@@ -454,6 +463,7 @@ const seedDefaultCoupons = async () => {
         discountType: 'percentage',
         discountValue: 10,
         minOrderAmount: 20,
+        visibility: 'public',
       },
       {
         code: 'VIPFAN20',
@@ -461,6 +471,7 @@ const seedDefaultCoupons = async () => {
         discountType: 'percentage',
         discountValue: 20,
         minOrderAmount: 40,
+        visibility: 'public',
       },
       {
         code: 'FREESHIP',
@@ -468,6 +479,7 @@ const seedDefaultCoupons = async () => {
         discountType: 'fixed',
         discountValue: 5,
         minOrderAmount: 25,
+        visibility: 'public',
       },
     ]);
   }
@@ -475,9 +487,24 @@ const seedDefaultCoupons = async () => {
 
 const getCoupons = async () => {
   await seedDefaultCoupons();
-  return Coupon.find({ isActive: true })
-    .select('code description discountType discountValue minOrderAmount')
+  const now = new Date();
+  const docs = await Coupon.find({
+    isActive: true,
+    visibility: { $ne: 'private' },
+    $or: [{ expiresAt: null }, { expiresAt: { $exists: false } }, { expiresAt: { $gt: now } }],
+  })
+    .select(
+      'code description discountType discountValue minOrderAmount maxDiscountAmount expiresAt usageLimit usedCount visibility'
+    )
+    .sort({ createdAt: -1 })
     .lean();
+
+  return docs
+    .filter((coupon) => isPublicRedeemableCoupon(coupon, now))
+    .map(({ usageLimit: _usageLimit, usedCount: _usedCount, ...rest }) => ({
+      ...rest,
+      visibility: rest.visibility === 'private' ? 'private' : 'public',
+    }));
 };
 
 const validateCoupon = async (code, subtotal) => {
