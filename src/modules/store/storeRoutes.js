@@ -75,11 +75,28 @@ router.delete(
   authorizeUser,
   storeController.removeFromCartController
 );
+// quote cart before checkout
+router.post(
+  '/quote',
+  authorizeUser,
+  storeController.quoteCartController
+);
 // checkout cart
 router.post(
   '/checkout',
   authorizeUser,
   storeController.checkoutController
+);
+// release unpaid pending order & restore cart
+router.post(
+  '/order/:orderId/release-pending',
+  authorizeUser,
+  storeController.releasePendingOrderController
+);
+// external courier webhook receiver (secret authenticated)
+router.post(
+  '/courier-webhook/:providerKey',
+  storeController.courierWebhookController
 );
 // get order history
 router.get(

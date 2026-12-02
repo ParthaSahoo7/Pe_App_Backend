@@ -5,82 +5,286 @@ import Order from '../../models/Order.js';
 import WebhookEvent from '../../models/WebhookEvent.js';
 import { releaseInventory } from '../store/storeServices.js';
 import { httpError } from '../../utils/security.js';
-const initiateSubscriptionPayment = async () => { throw httpError(410, 'Use Apple or Google subscriptions.', 'NATIVE_BILLING_REQUIRED'); };
+
+const initiateSubscriptionPayment = async () => {
+  throw httpError(410, 'Use Apple or Google subscriptions.', 'NATIVE_BILLING_REQUIRED');
+};
+
 export async function orderIntent(order) {
- const stripe = getStripe();
- return stripe.paymentIntents.create({ amount: Math.round(order.totalAmount * 100), currency: order.currency,
-  automatic_payment_methods: { enabled: true }, metadata: { orderId: String(order._id), userId: String(order.user) } }, { idempotencyKey: `order:${order._id}` });
+  const stripe = getStripe();
+  return stripe.paymentIntents.create(
+    {
+      amount: Math.round(order.totalAmount * 100),
+      currency: order.currency,
+      automatic_payment_methods: { enabled: true },
+      metadata: { orderId: String(order._id), userId: String(order.user) },
+    },
+    { idempotencyKey: `order:${order._id}` }
+  );
 }
+
+async function markPaymentAndOrderPaid(payment, session) {
+  const stripe = getStripe();
+  const order = await Order.findById(payment.orderId).session(session);
+  if (!order || order.inventoryReleased) {
+    throw httpError(409, 'Paid order requires reconciliation.');
+  }
+  if (order.taxCalculationId && !order.taxTransactionId) {
+    const tax = await stripe.tax.transactions.createFromCalculation(
+      { calculation: order.taxCalculationId, reference: String(order._id) },
+      { idempotencyKey: `order-tax:${order._id}` }
+    );
+    await Order.updateOne({ _id: order._id }, { $set: { taxTransactionId: tax.id } }, { session });
+  }
+  payment.status = 'succeeded';
+  await payment.save({ session });
+  const updated = await Order.findOneAndUpdate(
+    { _id: payment.orderId, status: 'pending', inventoryReleased: false },
+    {
+      $set: { status: 'paid', paidAt: new Date() },
+      $push: {
+        trackingEvents: {
+          status: 'paid',
+          title: 'Payment Confirmed',
+          description: 'Payment confirmed and queued for fulfillment.',
+          source: 'system',
+          timestamp: new Date(),
+        },
+      },
+    },
+    { session, new: true }
+  );
+  return updated || order;
+}
+
 const createPayment = async ({ userId, orderId }) => {
- const order = await Order.findOne({ _id: orderId, user: userId });
- if (!order) throw httpError(404, 'Order not found.');
- if (order.status !== 'pending' || order.inventoryReleased || order.reservationExpiresAt <= new Date()) throw httpError(409, 'Order is no longer payable.');
- const stripe = getStripe();
- const intent = await orderIntent(order);
- await Order.updateOne({ _id: order._id }, { $set: { stripePaymentIntentId: intent.id } });
- const payment = await Payment.findOneAndUpdate({ stripePaymentIntentId: intent.id }, { $setOnInsert: { userId, orderId, type: 'merchandise',
-  amount: order.totalAmount, currency: order.currency, paymentMethod: 'automatic', status: 'pending' } }, { upsert: true, new: true, runValidators: true });
- return { payment, clientSecret: intent.client_secret };
+  const order = await Order.findOne({ _id: orderId, user: userId });
+  if (!order) throw httpError(404, 'Order not found.');
+  if (
+    order.status !== 'pending' ||
+    order.inventoryReleased ||
+    order.reservationExpiresAt <= new Date()
+  ) {
+    throw httpError(409, 'Order is no longer payable.');
+  }
+  const intent = await orderIntent(order);
+  await Order.updateOne({ _id: order._id }, { $set: { stripePaymentIntentId: intent.id } });
+  const payment = await Payment.findOneAndUpdate(
+    { stripePaymentIntentId: intent.id },
+    {
+      $setOnInsert: {
+        userId,
+        orderId,
+        type: 'merchandise',
+        amount: order.totalAmount,
+        currency: order.currency,
+        paymentMethod: 'automatic',
+        status: 'pending',
+      },
+    },
+    { upsert: true, new: true, runValidators: true }
+  );
+  return { payment, clientSecret: intent.client_secret };
 };
+
 const initiateMerchandisePayment = async (userId, data) => {
- const { payment, clientSecret } = await createPayment({ userId, orderId: data.orderId });
- return { paymentId: payment._id, orderId: data.orderId, clientSecret };
+  const { payment, clientSecret } = await createPayment({ userId, orderId: data.orderId });
+  return { paymentId: payment._id, orderId: data.orderId, clientSecret };
 };
-const handleWebhook = async (payload, signature) => {
- const stripe = getStripe();
- if (!process.env.STRIPE_WEBHOOK_SECRET) throw httpError(503, 'Webhook is not configured.');
- const event = stripe.webhooks.constructEvent(payload, signature, process.env.STRIPE_WEBHOOK_SECRET);
- if (await WebhookEvent.exists({ provider: 'stripe', eventId: event.id })) return { duplicate: true };
- const session = await mongoose.startSession();
- try {
-  await session.withTransaction(async () => {
-   if (await WebhookEvent.exists({ provider: 'stripe', eventId: event.id }).session(session)) return;
-   const object = event.data.object;
-   const intentId = event.type.startsWith('charge.') ? object.payment_intent : object.id;
-   const payment = await Payment.findOne({ stripePaymentIntentId: intentId }).session(session);
-   const supported = ['payment_intent.succeeded', 'payment_intent.canceled', 'charge.refunded'].includes(event.type);
-   // A webhook can arrive before the intent has been persisted. Retry rather than lose it.
-   if (supported && !payment) throw httpError(503, 'Payment is awaiting reconciliation.');
-   if (payment?.type === 'merchandise') {
-    if (event.type === 'payment_intent.succeeded') {
-     if (object.amount_received !== Math.round(payment.amount * 100) || object.currency !== payment.currency) throw httpError(409, 'Payment amount mismatch.');
-     if (payment.refundStatus !== 'succeeded') {
-      const order = await Order.findById(payment.orderId).session(session);
-      if (!order || order.inventoryReleased) throw httpError(409, 'Paid order requires reconciliation.');
-      if (order.taxCalculationId && !order.taxTransactionId) {
-       const tax = await stripe.tax.transactions.createFromCalculation({ calculation: order.taxCalculationId, reference: String(order._id) }, { idempotencyKey: `order-tax:${order._id}` });
-       await Order.updateOne({ _id: order._id }, { $set: { taxTransactionId: tax.id } }, { session });
+
+const confirmMerchandisePayment = async (userId, orderId) => {
+  const order = await Order.findOne({ _id: orderId, user: userId });
+  if (!order) throw httpError(404, 'Order not found.');
+  if (order.status !== 'pending') {
+    return order;
+  }
+  if (!order.stripePaymentIntentId) {
+    throw httpError(409, 'Payment has not been initiated for this order.');
+  }
+
+  const stripe = getStripe();
+  const intent = await stripe.paymentIntents.retrieve(order.stripePaymentIntentId);
+  if (intent?.status !== 'succeeded') {
+    throw httpError(409, `Payment is not completed (status: ${intent?.status || 'unknown'}).`);
+  }
+  const expectedAmount = Math.round(order.totalAmount * 100);
+  if (intent.amount_received !== expectedAmount || intent.currency !== order.currency) {
+    throw httpError(409, 'Payment amount mismatch.');
+  }
+
+  const session = await mongoose.startSession();
+  let updatedOrder = order;
+  try {
+    await session.withTransaction(async () => {
+      let payment = await Payment.findOne({ stripePaymentIntentId: intent.id }).session(session);
+      if (!payment) {
+        [payment] = await Payment.create(
+          [
+            {
+              userId,
+              orderId: order._id,
+              stripePaymentIntentId: intent.id,
+              type: 'merchandise',
+              amount: order.totalAmount,
+              currency: order.currency,
+              paymentMethod: 'automatic',
+              status: 'pending',
+            },
+          ],
+          { session }
+        );
       }
-      payment.status = 'succeeded'; await payment.save({ session });
-      await Order.updateOne({ _id: payment.orderId, status: 'pending', inventoryReleased: false }, { $set: { status: 'paid' } }, { session });
-     }
-    } else if (event.type === 'payment_intent.canceled') {
-     if (payment.status !== 'succeeded') { payment.status = 'canceled'; await payment.save({ session }); await releaseInventory(payment.orderId, 'cancelled', session); }
-    } else if (event.type === 'charge.refunded' && object.amount_refunded === object.amount) {
-     const order = await Order.findById(payment.orderId).session(session);
-     if (order?.taxTransactionId && !order.taxReversalId) {
-      const reversal = await stripe.tax.transactions.createReversal({ mode: 'full', original_transaction: order.taxTransactionId, reference: `refund:${order._id}` }, { idempotencyKey: `order-tax-refund:${order._id}` });
-      await Order.updateOne({ _id: order._id }, { $set: { taxReversalId: reversal.id } }, { session });
-     }
-     payment.refundStatus = 'succeeded'; await payment.save({ session });
-     await releaseInventory(payment.orderId, 'refunded', session);
-     await Order.updateOne({ _id: payment.orderId }, { $set: { status: 'refunded' } }, { session });
-    }
-   }
-   await WebhookEvent.create([{ provider: 'stripe', eventId: event.id }], { session });
-  });
- } catch (error) { if (error.code !== 11000) throw error; } finally { await session.endSession(); }
- return { processed: true };
+      if (payment.refundStatus !== 'succeeded') {
+        updatedOrder = await markPaymentAndOrderPaid(payment, session);
+      }
+    });
+  } finally {
+    await session.endSession();
+  }
+  return updatedOrder;
 };
+
+const handleWebhook = async (payload, signature) => {
+  const stripe = getStripe();
+  if (!process.env.STRIPE_WEBHOOK_SECRET) throw httpError(503, 'Webhook is not configured.');
+  const event = stripe.webhooks.constructEvent(
+    payload,
+    signature,
+    process.env.STRIPE_WEBHOOK_SECRET
+  );
+  if (await WebhookEvent.exists({ provider: 'stripe', eventId: event.id })) {
+    return { duplicate: true };
+  }
+  const session = await mongoose.startSession();
+  try {
+    await session.withTransaction(async () => {
+      if (await WebhookEvent.exists({ provider: 'stripe', eventId: event.id }).session(session)) {
+        return;
+      }
+      const object = event.data.object;
+      const intentId = event.type.startsWith('charge.') ? object.payment_intent : object.id;
+      const payment = await Payment.findOne({ stripePaymentIntentId: intentId }).session(session);
+      const supported = [
+        'payment_intent.succeeded',
+        'payment_intent.canceled',
+        'charge.refunded',
+      ].includes(event.type);
+      // A webhook can arrive before the intent has been persisted. Retry rather than lose it.
+      if (supported && !payment) throw httpError(503, 'Payment is awaiting reconciliation.');
+      if (payment?.type === 'merchandise') {
+        if (event.type === 'payment_intent.succeeded') {
+          if (
+            object.amount_received !== Math.round(payment.amount * 100) ||
+            object.currency !== payment.currency
+          ) {
+            throw httpError(409, 'Payment amount mismatch.');
+          }
+          if (payment.refundStatus !== 'succeeded') {
+            await markPaymentAndOrderPaid(payment, session);
+          }
+        } else if (event.type === 'payment_intent.canceled') {
+          if (payment.status !== 'succeeded') {
+            payment.status = 'canceled';
+            await payment.save({ session });
+            await releaseInventory(payment.orderId, 'cancelled', session);
+            await Order.updateOne(
+              { _id: payment.orderId },
+              {
+                $set: { cancelledAt: new Date(), cancellationReason: 'Payment intent canceled' },
+                $push: {
+                  trackingEvents: {
+                    status: 'cancelled',
+                    title: 'Payment Canceled',
+                    description: 'Payment intent was canceled and reserved stock was released.',
+                    source: 'system',
+                    timestamp: new Date(),
+                  },
+                },
+              },
+              { session }
+            );
+          }
+        } else if (event.type === 'charge.refunded' && object.amount_refunded === object.amount) {
+          const order = await Order.findById(payment.orderId).session(session);
+          if (order?.taxTransactionId && !order.taxReversalId) {
+            const reversal = await stripe.tax.transactions.createReversal(
+              {
+                mode: 'full',
+                original_transaction: order.taxTransactionId,
+                reference: `refund:${order._id}`,
+              },
+              { idempotencyKey: `order-tax-refund:${order._id}` }
+            );
+            await Order.updateOne(
+              { _id: order._id },
+              { $set: { taxReversalId: reversal.id } },
+              { session }
+            );
+          }
+          payment.refundStatus = 'succeeded';
+          await payment.save({ session });
+          await releaseInventory(payment.orderId, 'refunded', session);
+          await Order.updateOne(
+            { _id: payment.orderId },
+            {
+              $set: { status: 'refunded', refundedAt: new Date() },
+              $push: {
+                trackingEvents: {
+                  status: 'refunded',
+                  title: 'Payment Refunded',
+                  description: 'Full refund confirmed.',
+                  source: 'system',
+                  timestamp: new Date(),
+                },
+              },
+            },
+            { session }
+          );
+        }
+      }
+      await WebhookEvent.create([{ provider: 'stripe', eventId: event.id }], { session });
+    });
+  } catch (error) {
+    if (error.code !== 11000) throw error;
+  } finally {
+    await session.endSession();
+  }
+  return { processed: true };
+};
+
 const getTransaction = async (userId, paymentId) => {
- const payment = await Payment.findOne({ _id: paymentId, userId }); if (!payment) throw httpError(404, 'Payment not found.'); return payment;
+  const payment = await Payment.findOne({ _id: paymentId, userId });
+  if (!payment) throw httpError(404, 'Payment not found.');
+  return payment;
 };
+
 const initiateRefund = async (userId, paymentId) => {
- const payment = await getTransaction(userId, paymentId);
- const order = await Order.findOne({ _id: payment.orderId, user: userId });
- if (payment.type !== 'merchandise' || payment.status !== 'succeeded' || order?.status !== 'paid') throw httpError(409, 'Contact support for this refund.');
- const refund = await getStripe().refunds.create({ payment_intent: payment.stripePaymentIntentId }, { idempotencyKey: `refund:${payment._id}` });
- await Payment.updateOne({ _id: payment._id, refundStatus: { $ne: 'succeeded' } }, { $set: { refundStatus: 'requested', stripeRefundId: refund.id } });
- return { refundId: refund.id, status: refund.status };
+  const payment = await getTransaction(userId, paymentId);
+  const order = await Order.findOne({ _id: payment.orderId, user: userId });
+  if (
+    payment.type !== 'merchandise' ||
+    payment.status !== 'succeeded' ||
+    order?.status !== 'paid'
+  ) {
+    throw httpError(409, 'Contact support for this refund.');
+  }
+  const refund = await getStripe().refunds.create(
+    { payment_intent: payment.stripePaymentIntentId },
+    { idempotencyKey: `refund:${payment._id}` }
+  );
+  await Payment.updateOne(
+    { _id: payment._id, refundStatus: { $ne: 'succeeded' } },
+    { $set: { refundStatus: 'requested', stripeRefundId: refund.id } }
+  );
+  return { refundId: refund.id, status: refund.status };
 };
-export default { initiateSubscriptionPayment, initiateMerchandisePayment, createPayment, handleWebhook, getTransaction, initiateRefund };
+
+export default {
+  initiateSubscriptionPayment,
+  initiateMerchandisePayment,
+  confirmMerchandisePayment,
+  createPayment,
+  handleWebhook,
+  getTransaction,
+  initiateRefund,
+};

@@ -1,127 +1,483 @@
 import mongoose from 'mongoose';
+import crypto from 'crypto';
 import Product from '../../models/Products.js';
 import Cart from '../../models/Cart.js';
 import Order from '../../models/Order.js';
+import Payment from '../../models/Payment.js';
 import Address from '../../models/Address.js';
-import { httpError } from '../../utils/security.js';
-import { quantity, orderLines } from '../../domain/commerce.js';
 import Coupon from '../../models/Coupon.js';
 import ProductReview from '../../models/ProductReview.js';
 import UserProfile from '../../models/UserProfile.js';
 import UserAuth from '../../models/UserAuth.js';
-const fields = data => Object.fromEntries([
-  'name', 'description', 'price', 'compareAtPrice', 'category', 'stock', 'images',
-  'isActive', 'sizeGuide', 'artist', 'sizes', 'colors', 'colorImages', 'variantStock',
-  'bundleMedia', 'bundleDiscountPercent', 'isFeatured', 'rating', 'reviewsCount'
-].filter(k => data[k] !== undefined).map(k => [k, data[k]]));
-const createProduct = data => Product.create(fields(data));
-const updateProduct = (id, data) => Product.findByIdAndUpdate(id, { $set: fields(data) }, { new: true, runValidators: true }).populate('artist', 'name avatar thumbnailUrl').populate('bundleMedia', 'title coverImageUrl audioUrl duration');
-const deleteProduct = id => Product.findByIdAndUpdate(id, { $set: { isActive: false } });
-const getAllProducts = () => Product.find({ isActive: { $ne: false } }).populate('artist', 'name avatar thumbnailUrl').populate('bundleMedia', 'title coverImageUrl audioUrl duration').sort({ isFeatured: -1, createdAt: -1 }).limit(100).lean();
-const getProductById = id => Product.findOne({ _id: id, isActive: { $ne: false } }).populate('artist', 'name avatar thumbnailUrl bio').populate('bundleMedia', 'title coverImageUrl audioUrl duration type');
-const getCart = async user => (await Cart.findOne({ user }).populate('items.product')) || { user, items: [] };
-const addToCart = async (user, { productId, quantity: value, size = '', color = '', replace = false }) => {
- quantity(value);
- const product = await getProductById(productId);
- if (!product) throw httpError(404, 'Product not found.');
- // Serialize cart edits with optimistic concurrency; retryable conflict is preferable to lost quantities.
- let cart = await Cart.findOne({ user });
- if (!cart) cart = new Cart({ user, items: [] });
- const cleanSize = (size || '').trim();
- const cleanColor = (color || '').trim();
- const item = cart.items.find(x =>
-   String(x.product) === String(productId) &&
-   (x.size || '') === cleanSize &&
-   (x.color || '') === cleanColor
- );
- const next = replace ? value : (item?.quantity || 0) + value;
- quantity(next);
- if (next > product.stock) throw httpError(409, 'Not enough stock.');
- if (item) item.quantity = next; else cart.items.push({ product: productId, quantity: next, size: cleanSize, color: cleanColor });
- await cart.save(); return getCart(user);
-};
-const removeFromCart = (user, itemId) => Cart.findOneAndUpdate({ user }, { $pull: { items: { $or: [{ _id: itemId }, { product: itemId }] } } }, { new: true });
-const getAddressByUserId = user => Address.findOne({ user, isDeleted: false });
-const getOrderById = async (orderId, userId) => {
- const order = await Order.findOne({ _id: orderId, user: userId }).populate('items.product');
- if (!order) throw httpError(404, 'Order not found.'); return order;
-};
-const getOrderHistory = user => Order.find({ user }).sort({ createdAt: -1 }).limit(100).populate('items.product');
-const checkout = async (user, { addressId, checkoutKey, couponCode }) => {
- if (!/^[a-zA-Z0-9_-]{16,100}$/.test(checkoutKey || '')) throw httpError(400, 'A valid checkout key is required.');
- const existing = await Order.findOne({ user, checkoutKey }); if (existing) return existing;
- if (process.env.COMMERCE_ENABLED === 'false') throw httpError(503, 'Checkout is disabled.');
- const session = await mongoose.startSession(); let order;
- try { await session.withTransaction(async () => {
-  const duplicate = await Order.findOne({ user, checkoutKey }).session(session); if (duplicate) { order = duplicate; return; }
-  const address = await Address.findOne({ _id: addressId, user, isDeleted: false }).session(session).lean();
-  if (!address || !['USA','US'].includes(address.country)) throw httpError(400, 'Choose a US delivery address.');
-  const cart = await Cart.findOne({ user }).populate('items.product').session(session);
-  const items = orderLines(cart?.items || []);
-  for (const item of items) {
-   const changed = await Product.updateOne({ _id: item.product, stock: { $gte: item.quantity }, isActive: { $ne: false } }, { $inc: { stock: -item.quantity } }, { session });
-   if (!changed.modifiedCount) throw httpError(409, 'Stock changed. Please review your cart.');
-  }
-  const subtotalCents = items.reduce((sum, item) => sum + item.unitPriceCents * item.quantity, 0);
+import CourierIntegration from '../../models/CourierIntegration.js';
+import Notification from '../../models/Notification.js';
+import { httpError } from '../../utils/security.js';
+import {
+  quantity,
+  orderLines,
+  resolveProductStock,
+  calculateCouponDiscountCents,
+} from '../../domain/commerce.js';
+import {
+  buildCarrierTrackingUrl,
+  normalizeExternalOrderStatus,
+} from './courierService.js';
 
-  let discountCents = 0;
-  let appliedCouponCode = null;
-  if (couponCode) {
-    const coupon = await Coupon.findOne({ code: String(couponCode).toUpperCase().trim(), isActive: true }).session(session);
-    if (coupon) {
-      const subtotal = subtotalCents / 100;
-      if (!coupon.minOrderAmount || subtotal >= coupon.minOrderAmount) {
-        if (coupon.discountType === 'percentage') {
-          discountCents = Math.round((subtotalCents * coupon.discountValue) / 100);
-        } else {
-          discountCents = Math.round(coupon.discountValue * 100);
-        }
-        if (coupon.maxDiscountAmount) {
-          discountCents = Math.min(discountCents, Math.round(coupon.maxDiscountAmount * 100));
-        }
-        discountCents = Math.min(discountCents, subtotalCents);
-        appliedCouponCode = coupon.code;
-        await Coupon.updateOne({ _id: coupon._id }, { $inc: { usedCount: 1 } }, { session });
+const fields = (data) =>
+  Object.fromEntries(
+    [
+      'name',
+      'description',
+      'price',
+      'compareAtPrice',
+      'category',
+      'stock',
+      'images',
+      'isActive',
+      'sizeGuide',
+      'artist',
+      'sizes',
+      'colors',
+      'colorImages',
+      'variantStock',
+      'bundleMedia',
+      'bundleDiscountPercent',
+      'isFeatured',
+      'rating',
+      'reviewsCount',
+    ]
+      .filter((k) => data[k] !== undefined)
+      .map((k) => [k, data[k]])
+  );
+
+const createProduct = (data) => Product.create(fields(data));
+const updateProduct = (id, data) =>
+  Product.findByIdAndUpdate(id, { $set: fields(data) }, { new: true, runValidators: true })
+    .populate('artist', 'name avatar thumbnailUrl')
+    .populate('bundleMedia', 'title coverImageUrl audioUrl duration');
+const deleteProduct = (id) =>
+  Product.findByIdAndUpdate(id, { $set: { isActive: false } });
+const getAllProducts = () =>
+  Product.find({ isActive: { $ne: false } })
+    .populate('artist', 'name avatar thumbnailUrl')
+    .populate('bundleMedia', 'title coverImageUrl audioUrl duration')
+    .sort({ isFeatured: -1, createdAt: -1 })
+    .limit(100)
+    .lean();
+const getProductById = (id) =>
+  Product.findOne({ _id: id, isActive: { $ne: false } })
+    .populate('artist', 'name avatar thumbnailUrl bio')
+    .populate('bundleMedia', 'title coverImageUrl audioUrl duration type');
+
+const getCart = async (user) =>
+  (await Cart.findOne({ user }).populate('items.product')) || { user, items: [] };
+
+const addToCart = async (
+  user,
+  { productId, quantity: value, size = '', color = '', replace = false }
+) => {
+  quantity(value);
+  const product = await getProductById(productId);
+  if (!product) throw httpError(404, 'Product not found.');
+  let cart = await Cart.findOne({ user });
+  if (!cart) cart = new Cart({ user, items: [] });
+  const cleanSize = (size || '').trim();
+  const cleanColor = (color || '').trim();
+  const item = cart.items.find(
+    (x) =>
+      String(x.product) === String(productId) &&
+      (x.size || '') === cleanSize &&
+      (x.color || '') === cleanColor
+  );
+  const next = replace ? value : (item?.quantity || 0) + value;
+  quantity(next);
+  const availableStock = resolveProductStock(product, cleanSize, cleanColor);
+  if (availableStock <= 0) {
+    throw httpError(409, 'This item or selected variant is currently out of stock.');
+  }
+  if (next > availableStock) {
+    throw httpError(409, `Only ${availableStock} left in stock for this selection.`);
+  }
+  if (item) item.quantity = next;
+  else cart.items.push({ product: productId, quantity: next, size: cleanSize, color: cleanColor });
+  await cart.save();
+  return getCart(user);
+};
+
+const removeFromCart = async (user, itemId) => {
+  const updated = await Cart.findOneAndUpdate(
+    { user },
+    { $pull: { items: { $or: [{ _id: itemId }, { product: itemId }] } } },
+    { new: true }
+  ).populate('items.product');
+  return updated || { user, items: [] };
+};
+
+const getAddressByUserId = (user) => Address.findOne({ user, isDeleted: false });
+
+const getOrderById = async (orderId, userId) => {
+  const order = await Order.findOne({ _id: orderId, user: userId }).populate('items.product');
+  if (!order) throw httpError(404, 'Order not found.');
+  return order;
+};
+
+const getOrderHistory = (user) =>
+  Order.find({ user }).sort({ createdAt: -1 }).limit(100).populate('items.product');
+
+export async function releaseInventory(orderId, status = 'cancelled', session) {
+  const order = await Order.findOneAndUpdate(
+    { _id: orderId, inventoryReleased: false, status: { $in: ['pending', 'paid', 'processing'] } },
+    { $set: { inventoryReleased: true, status } },
+    { session, new: true }
+  );
+  if (!order) return null;
+  for (const item of order.items) {
+    const inc = { stock: item.quantity };
+    if (item.variantKey) {
+      inc[`variantStock.${item.variantKey}`] = item.quantity;
+    }
+    await Product.updateOne({ _id: item.product }, { $inc: inc }, { session });
+  }
+  return order;
+}
+
+export async function releaseExpiredPendingOrders(user) {
+  const filter = {
+    status: 'pending',
+    inventoryReleased: false,
+    reservationExpiresAt: { $lte: new Date() },
+    ...(user ? { user } : {}),
+  };
+  const expired = await Order.find(filter).select('_id').limit(20).lean();
+  for (const row of expired) {
+    await releaseInventory(row._id, 'cancelled');
+    await Order.updateOne(
+      { _id: row._id, status: 'cancelled' },
+      {
+        $set: {
+          cancelledAt: new Date(),
+          cancellationReason: 'Payment window expired',
+        },
+        $push: {
+          trackingEvents: {
+            status: 'cancelled',
+            title: 'Reservation Expired',
+            description: 'Unpaid reservation expired and stock was released.',
+            source: 'system',
+            timestamp: new Date(),
+          },
+        },
       }
+    );
+  }
+}
+
+async function resolveCouponDiscount(couponCode, subtotalCents, { incrementUsage = false, session = null } = {}) {
+  if (!couponCode || subtotalCents <= 0) {
+    return { discountCents: 0, appliedCouponCode: null, coupon: null };
+  }
+  const cleanCode = String(couponCode).toUpperCase().trim();
+  const query = Coupon.findOne({ code: cleanCode, isActive: true });
+  if (session) query.session(session);
+  const coupon = await query;
+  if (!coupon) return { discountCents: 0, appliedCouponCode: null, coupon: null };
+  if (coupon.expiresAt && new Date() > coupon.expiresAt) {
+    return { discountCents: 0, appliedCouponCode: null, coupon: null };
+  }
+  if (coupon.usageLimit && coupon.usedCount >= coupon.usageLimit) {
+    return { discountCents: 0, appliedCouponCode: null, coupon: null };
+  }
+  const discountCents = calculateCouponDiscountCents(coupon, subtotalCents);
+  if (discountCents <= 0) {
+    return { discountCents: 0, appliedCouponCode: null, coupon: null };
+  }
+  if (incrementUsage) {
+    await Coupon.updateOne({ _id: coupon._id }, { $inc: { usedCount: 1 } }, { session });
+  }
+  return { discountCents, appliedCouponCode: coupon.code, coupon };
+}
+
+const quoteCart = async (user, { addressId, couponCode } = {}) => {
+  await releaseExpiredPendingOrders(user);
+  const cart = await Cart.findOne({ user }).populate('items.product').lean();
+  const validRows = (cart?.items || []).filter((x) => x?.product && x.product.isActive !== false);
+  if (!validRows.length) {
+    return {
+      subtotalCents: 0,
+      discountCents: 0,
+      shippingCents: 0,
+      taxCents: 0,
+      totalCents: 0,
+      totalAmount: 0,
+      appliedCoupon: null,
+      itemCount: 0,
+    };
+  }
+
+  const items = orderLines(validRows);
+  const subtotalCents = items.reduce((sum, it) => sum + it.unitPriceCents * it.quantity, 0);
+  const { discountCents, appliedCouponCode } = await resolveCouponDiscount(
+    couponCode,
+    subtotalCents
+  );
+
+  let address = null;
+  if (addressId && mongoose.isValidObjectId(addressId)) {
+    address = await Address.findOne({ _id: addressId, user, isDeleted: false }).lean();
+  }
+  if (!address) {
+    address =
+      (await Address.findOne({ user, isDefault: true, isDeleted: false }).lean()) ||
+      (await Address.findOne({ user, isDeleted: false }).lean());
+  }
+
+  const envShipping = Number(process.env.US_SHIPPING_CENTS);
+  const defaultShippingCents =
+    Number.isInteger(envShipping) && envShipping >= 0 ? envShipping : 500;
+  let shippingCents = defaultShippingCents;
+  let taxCents = Math.round(Math.max(0, subtotalCents - discountCents) * 0.075);
+
+  if (address && ['USA', 'US'].includes(String(address.country || '').toUpperCase())) {
+    try {
+      const { quoteOrder } = await import('./taxService.js');
+      const quoted = await quoteOrder(items, address);
+      shippingCents = quoted.shippingCents;
+      taxCents = quoted.taxCents;
+    } catch {
+      // keep standard estimate fallback
     }
   }
 
-  // A server-side quote provider must be configured; client-supplied tax/shipping are never trusted.
-  const { quoteOrder } = await import('./taxService.js');
-  const { taxCents, shippingCents, calculationId } = await quoteOrder(items, address);
-  const totalAmount = Math.max(0, (subtotalCents - discountCents + taxCents + shippingCents) / 100);
-  const [created] = await Order.create([{
-    user,
-    checkoutKey,
-    items,
+  const totalCents = Math.max(0, subtotalCents - discountCents + taxCents + shippingCents);
+  return {
     subtotalCents,
     discountCents,
-    couponCode: appliedCouponCode,
-    taxCents,
     shippingCents,
-    taxCalculationId: calculationId,
-    totalAmount,
-    addressSnapshot: address,
-    reservationExpiresAt: new Date(Date.now() + 30 * 60_000)
-  }], { session });
-  order = created;
-  await Cart.updateOne({ _id: cart._id }, { $set: { items: [] } }, { session });
- }); return order; } finally { await session.endSession(); }
+    taxCents,
+    totalCents,
+    totalAmount: Number((totalCents / 100).toFixed(2)),
+    appliedCoupon: appliedCouponCode,
+    itemCount: items.reduce((sum, it) => sum + it.quantity, 0),
+  };
 };
+
+const checkout = async (user, { addressId, checkoutKey, couponCode }) => {
+  if (!/^[a-zA-Z0-9_-]{16,100}$/.test(checkoutKey || '')) {
+    throw httpError(400, 'A valid checkout key is required.');
+  }
+  const existing = await Order.findOne({ user, checkoutKey });
+  if (existing) return existing;
+  if (process.env.COMMERCE_ENABLED === 'false') throw httpError(503, 'Checkout is disabled.');
+
+  await releaseExpiredPendingOrders(user);
+
+  const session = await mongoose.startSession();
+  let order;
+  try {
+    await session.withTransaction(async () => {
+      const duplicate = await Order.findOne({ user, checkoutKey }).session(session);
+      if (duplicate) {
+        order = duplicate;
+        return;
+      }
+      const address = await Address.findOne({ _id: addressId, user, isDeleted: false })
+        .session(session)
+        .lean();
+      if (!address || !['USA', 'US'].includes(String(address.country || '').toUpperCase())) {
+        throw httpError(400, 'Choose a US delivery address.');
+      }
+      const cart = await Cart.findOne({ user }).populate('items.product').session(session);
+      const items = orderLines(cart?.items || []);
+      for (const item of items) {
+        const query = {
+          _id: item.product,
+          stock: { $gte: item.quantity },
+          isActive: { $ne: false },
+        };
+        const inc = { stock: -item.quantity };
+        if (item.variantKey) {
+          query[`variantStock.${item.variantKey}`] = { $gte: item.quantity };
+          inc[`variantStock.${item.variantKey}`] = -item.quantity;
+        }
+        const changed = await Product.updateOne(query, { $inc: inc }, { session });
+        if (!changed.modifiedCount) {
+          throw httpError(409, 'Stock changed. Please review your cart.');
+        }
+      }
+      const subtotalCents = items.reduce((sum, item) => sum + item.unitPriceCents * item.quantity, 0);
+      const { discountCents, appliedCouponCode } = await resolveCouponDiscount(
+        couponCode,
+        subtotalCents,
+        { incrementUsage: true, session }
+      );
+
+      // A server-side quote provider must be configured; client-supplied tax/shipping are never trusted.
+      const { quoteOrder } = await import('./taxService.js');
+      const { taxCents, shippingCents, calculationId } = await quoteOrder(items, address);
+      const totalAmount = Math.max(0, (subtotalCents - discountCents + taxCents + shippingCents) / 100);
+      const [created] = await Order.create(
+        [
+          {
+            user,
+            checkoutKey,
+            items,
+            subtotalCents,
+            discountCents,
+            couponCode: appliedCouponCode,
+            taxCents,
+            shippingCents,
+            taxCalculationId: calculationId,
+            totalAmount,
+            addressSnapshot: address,
+            reservationExpiresAt: new Date(Date.now() + 30 * 60_000),
+            trackingEvents: [
+              {
+                status: 'pending',
+                title: 'Order Initiated',
+                description: 'Order created and awaiting payment confirmation.',
+                source: 'system',
+                timestamp: new Date(),
+              },
+            ],
+          },
+        ],
+        { session }
+      );
+      order = created;
+      await Cart.updateOne({ _id: cart._id }, { $set: { items: [] } }, { session });
+    });
+    return order;
+  } finally {
+    await session.endSession();
+  }
+};
+
+const releasePendingOrder = async (orderId, userId, { reason = 'Payment canceled or did not complete', restoreCart = true } = {}) => {
+  if (!mongoose.isValidObjectId(orderId)) throw httpError(400, 'Invalid order ID.');
+  const existing = await Order.findOne({ _id: orderId, user: userId });
+  if (!existing) throw httpError(404, 'Order not found.');
+  if (existing.status !== 'pending') {
+    return { released: false, status: existing.status, restoredItems: 0 };
+  }
+
+  // Never release an order whose PaymentIntent already succeeded at Stripe.
+  if (existing.stripePaymentIntentId && process.env.STRIPE_SECRET_KEY) {
+    try {
+      const { getStripe } = await import('../../config/stripe.js');
+      const stripe = getStripe();
+      const intent = await stripe.paymentIntents.retrieve(existing.stripePaymentIntentId);
+      if (intent?.status === 'succeeded') {
+        throw httpError(409, 'Payment already completed for this order.');
+      }
+      if (['requires_payment_method', 'requires_confirmation', 'requires_action'].includes(intent?.status)) {
+        await stripe.paymentIntents.cancel(intent.id).catch(() => {});
+      }
+    } catch (err) {
+      if (err.status === 409) throw err;
+    }
+  }
+
+  const session = await mongoose.startSession();
+  let restoredItems = 0;
+  try {
+    await session.withTransaction(async () => {
+      const released = await releaseInventory(existing._id, 'cancelled', session);
+      if (!released) return;
+
+      await Order.updateOne(
+        { _id: existing._id },
+        {
+          $set: {
+            cancelledAt: new Date(),
+            cancellationReason: reason,
+          },
+          $push: {
+            trackingEvents: {
+              status: 'cancelled',
+              title: 'Checkout Canceled',
+              description: reason,
+              source: 'system',
+              timestamp: new Date(),
+            },
+          },
+        },
+        { session }
+      );
+
+      await Payment.updateMany(
+        { orderId: existing._id, status: 'pending' },
+        { $set: { status: 'canceled' } },
+        { session }
+      );
+
+      if (restoreCart && existing.items?.length) {
+        let cart = await Cart.findOne({ user: userId }).session(session);
+        if (!cart) {
+          cart = new Cart({ user: userId, items: [] });
+        }
+        for (const item of existing.items) {
+          const idx = cart.items.findIndex(
+            (c) =>
+              String(c.product) === String(item.product) &&
+              (c.size || '') === (item.size || '') &&
+              (c.color || '') === (item.color || '')
+          );
+          if (idx >= 0) {
+            cart.items[idx].quantity = Math.min(99, cart.items[idx].quantity + item.quantity);
+          } else {
+            cart.items.push({
+              product: item.product,
+              quantity: item.quantity,
+              size: item.size || '',
+              color: item.color || '',
+            });
+          }
+          restoredItems += item.quantity;
+        }
+        await cart.save({ session });
+      }
+    });
+  } finally {
+    await session.endSession();
+  }
+
+  return { released: true, status: 'cancelled', restoredItems };
+};
+
 const seedDefaultCoupons = async () => {
   const count = await Coupon.countDocuments();
   if (count === 0) {
     await Coupon.create([
-      { code: 'WELCOME10', description: '10% off your entire order', discountType: 'percentage', discountValue: 10, minOrderAmount: 20 },
-      { code: 'VIPFAN20', description: '20% VIP fan discount', discountType: 'percentage', discountValue: 20, minOrderAmount: 40 },
-      { code: 'FREESHIP', description: 'Flat $5.00 shipping credit', discountType: 'fixed', discountValue: 5, minOrderAmount: 25 },
+      {
+        code: 'WELCOME10',
+        description: '10% off your entire order',
+        discountType: 'percentage',
+        discountValue: 10,
+        minOrderAmount: 20,
+      },
+      {
+        code: 'VIPFAN20',
+        description: '20% VIP fan discount',
+        discountType: 'percentage',
+        discountValue: 20,
+        minOrderAmount: 40,
+      },
+      {
+        code: 'FREESHIP',
+        description: 'Flat $5.00 shipping credit',
+        discountType: 'fixed',
+        discountValue: 5,
+        minOrderAmount: 25,
+      },
     ]);
   }
 };
 
 const getCoupons = async () => {
   await seedDefaultCoupons();
-  return Coupon.find({ isActive: true }).select('code description discountType discountValue minOrderAmount').lean();
+  return Coupon.find({ isActive: true })
+    .select('code description discountType discountValue minOrderAmount')
+    .lean();
 };
 
 const validateCoupon = async (code, subtotal) => {
@@ -130,32 +486,31 @@ const validateCoupon = async (code, subtotal) => {
   if (!cleanCode) throw httpError(400, 'Please enter a coupon code.');
   const coupon = await Coupon.findOne({ code: cleanCode, isActive: true });
   if (!coupon) throw httpError(404, `Coupon "${cleanCode}" is invalid or expired.`);
-  if (coupon.expiresAt && new Date() > coupon.expiresAt) throw httpError(400, `Coupon "${cleanCode}" has expired.`);
-  if (coupon.usageLimit && coupon.usedCount >= coupon.usageLimit) throw httpError(400, 'Coupon usage limit reached.');
+  if (coupon.expiresAt && new Date() > coupon.expiresAt) {
+    throw httpError(400, `Coupon "${cleanCode}" has expired.`);
+  }
+  if (coupon.usageLimit && coupon.usedCount >= coupon.usageLimit) {
+    throw httpError(400, 'Coupon usage limit reached.');
+  }
   const orderSubtotal = Number(subtotal) || 0;
   if (coupon.minOrderAmount && orderSubtotal < coupon.minOrderAmount) {
     throw httpError(400, `Coupon requires a minimum order of $${coupon.minOrderAmount.toFixed(2)}.`);
   }
 
-  let discountAmount = 0;
-  if (coupon.discountType === 'percentage') {
-    discountAmount = (orderSubtotal * coupon.discountValue) / 100;
-    if (coupon.maxDiscountAmount > 0 && discountAmount > coupon.maxDiscountAmount) {
-      discountAmount = coupon.maxDiscountAmount;
-    }
-  } else {
-    discountAmount = Math.min(coupon.discountValue, orderSubtotal);
-  }
-
-  const finalTotal = Math.max(0, orderSubtotal - discountAmount);
+  const subtotalCents = Math.round(orderSubtotal * 100);
+  const discountCents = calculateCouponDiscountCents(coupon, subtotalCents);
+  const discountAmount = Number((discountCents / 100).toFixed(2));
+  const finalTotal = Number(Math.max(0, orderSubtotal - discountAmount).toFixed(2));
   return {
     valid: true,
     code: coupon.code,
     description: coupon.description,
     discountType: coupon.discountType,
     discountValue: coupon.discountValue,
-    discountAmount: Number(discountAmount.toFixed(2)),
-    finalTotal: Number(finalTotal.toFixed(2)),
+    discountAmount,
+    discount: discountAmount,
+    discountCents,
+    finalTotal,
   };
 };
 
@@ -191,9 +546,10 @@ const addProductReview = async (userId, { productId, rating, comment, photos = [
 
   const allReviews = await ProductReview.find({ productId });
   const reviewsCount = allReviews.length;
-  const avgRating = reviewsCount > 0
-    ? Number((allReviews.reduce((sum, r) => sum + r.rating, 0) / reviewsCount).toFixed(1))
-    : 5.0;
+  const avgRating =
+    reviewsCount > 0
+      ? Number((allReviews.reduce((sum, r) => sum + r.rating, 0) / reviewsCount).toFixed(1))
+      : 5.0;
 
   await Product.findByIdAndUpdate(productId, { $set: { rating: avgRating, reviewsCount } });
 
@@ -203,33 +559,176 @@ const addProductReview = async (userId, { productId, rating, comment, photos = [
     if (nextPoints >= 500) tier = 'VIP Platinum';
     else if (nextPoints >= 300) tier = 'Gold';
     else if (nextPoints >= 200) tier = 'Silver';
-    await UserProfile.updateOne({ userId }, { $set: { loyaltyPoints: nextPoints, loyaltyTier: tier } });
+    await UserProfile.updateOne(
+      { userId },
+      { $set: { loyaltyPoints: nextPoints, loyaltyTier: tier } }
+    );
   }
 
   return review;
 };
 
-export async function releaseInventory(orderId, status = 'cancelled', session) {
-  const order = await Order.findOneAndUpdate({ _id: orderId, inventoryReleased: false, status: { $in: ['pending', 'paid'] } },
-   { $set: { inventoryReleased: true, status } }, { session, new: true });
-  if (!order) return;
-  for (const item of order.items) await Product.updateOne({ _id: item.product }, { $inc: { stock: item.quantity } }, { session });
-}
-
 export async function cancelOrder(orderId, userId, reason = 'User requested cancellation') {
   const order = await Order.findOne({ _id: orderId, user: userId });
   if (!order) throw httpError(404, 'Order not found.');
-  if (['cancelled', 'delivered', 'refunded'].includes(order.status)) {
+  if (['cancelled', 'delivered', 'refunded', 'completed'].includes(order.status)) {
     throw httpError(400, `Order cannot be cancelled because it is already ${order.status}.`);
   }
-  if (order.status === 'shipped') {
-    throw httpError(400, 'Order has already been shipped. Please request a return upon delivery.');
+  if (['shipped', 'out_for_delivery'].includes(order.status)) {
+    throw httpError(
+      400,
+      'Order has already been shipped. Please contact support for a return once delivered.'
+    );
   }
-  await releaseInventory(orderId, 'cancelled');
-  order.status = 'cancelled';
-  order.cancellationReason = reason;
-  await order.save();
-  return order;
+
+  let finalStatus = 'cancelled';
+  if (order.status === 'paid' && order.stripePaymentIntentId && process.env.STRIPE_SECRET_KEY) {
+    const payment = await Payment.findOne({ orderId: order._id, status: 'succeeded' });
+    if (payment?.stripePaymentIntentId) {
+      const { getStripe } = await import('../../config/stripe.js');
+      const stripe = getStripe();
+      const refund = await stripe.refunds.create(
+        { payment_intent: payment.stripePaymentIntentId },
+        { idempotencyKey: `user-cancel:${order._id}` }
+      );
+      payment.refundStatus = 'succeeded';
+      payment.stripeRefundId = refund.id;
+      await payment.save();
+      finalStatus = 'refunded';
+    }
+  }
+
+  const session = await mongoose.startSession();
+  try {
+    await session.withTransaction(async () => {
+      await releaseInventory(orderId, finalStatus, session);
+      await Order.updateOne(
+        { _id: orderId },
+        {
+          $set: {
+            status: finalStatus,
+            cancellationReason: reason,
+            ...(finalStatus === 'refunded'
+              ? { refundedAt: new Date(), refundReason: reason }
+              : { cancelledAt: new Date() }),
+          },
+          $push: {
+            trackingEvents: {
+              status: finalStatus,
+              title: finalStatus === 'refunded' ? 'Order Canceled & Refunded' : 'Order Canceled',
+              description: reason,
+              source: 'system',
+              timestamp: new Date(),
+            },
+          },
+        },
+        { session }
+      );
+    });
+  } finally {
+    await session.endSession();
+  }
+
+  return Order.findById(orderId).populate('items.product');
+}
+
+export async function processCourierWebhook(providerKey, payload = {}, headers = {}) {
+  const cleanProvider = String(providerKey || '').trim().toLowerCase();
+  const integration = await CourierIntegration.findOne({ providerKey: cleanProvider, isEnabled: true });
+  if (!integration) {
+    throw httpError(404, 'Courier integration not found or disabled.');
+  }
+
+  const configuredSecret = integration.credentials?.webhookSecret?.trim();
+  if (!configuredSecret) {
+    throw httpError(403, 'Webhook secret is not configured for this courier provider.');
+  }
+
+  const suppliedSecret = String(
+    headers['x-webhook-secret'] ||
+      headers['x-courier-secret'] ||
+      headers['x-shippo-token'] ||
+      headers['authorization']?.replace(/^Bearer\s+/i, '') ||
+      ''
+  ).trim();
+
+  const expectedBuf = Buffer.from(configuredSecret);
+  const suppliedBuf = Buffer.from(suppliedSecret);
+  if (
+    expectedBuf.length !== suppliedBuf.length ||
+    !crypto.timingSafeEqual(expectedBuf, suppliedBuf)
+  ) {
+    throw httpError(401, 'Invalid courier webhook signature.');
+  }
+
+  const orderId = payload.orderId || payload.metadata?.orderId;
+  const trackingNumber = payload.trackingNumber || payload.tracking_number;
+  let order = null;
+  if (orderId && mongoose.isValidObjectId(orderId)) {
+    order = await Order.findById(orderId);
+  } else if (trackingNumber) {
+    order = await Order.findOne({ trackingNumber: String(trackingNumber).trim() });
+  }
+  if (!order) throw httpError(404, 'Matching order not found.');
+
+  const mappedStatus = normalizeExternalOrderStatus(payload.status || payload.event);
+  const update = {};
+  if (trackingNumber) update.trackingNumber = String(trackingNumber).trim();
+  if (payload.carrier) update.carrier = String(payload.carrier).trim();
+  const trackingUrl = buildCarrierTrackingUrl({
+    carrier: update.carrier || order.carrier,
+    trackingNumber: update.trackingNumber || order.trackingNumber,
+    explicitUrl: payload.trackingUrl || payload.tracking_url,
+    template: integration.config?.trackingUrlTemplate,
+  });
+  if (trackingUrl) update.trackingUrl = trackingUrl;
+  if (mappedStatus && !['cancelled', 'refunded'].includes(order.status)) {
+    update.status = mappedStatus;
+    if (mappedStatus === 'shipped' && !order.shippedAt) update.shippedAt = new Date();
+    if (mappedStatus === 'out_for_delivery' && !order.outForDeliveryAt) {
+      update.outForDeliveryAt = new Date();
+    }
+    if (mappedStatus === 'delivered' && !order.deliveredAt) update.deliveredAt = new Date();
+  }
+
+  const eventEntry = {
+    status: mappedStatus || order.status,
+    title:
+      String(payload.title || payload.statusLabel || '').trim() ||
+      `Courier Update (${integration.displayName})`,
+    description: String(payload.description || payload.message || '').trim(),
+    location: String(payload.location || '').trim(),
+    source: 'courier',
+    timestamp: payload.timestamp ? new Date(payload.timestamp) : new Date(),
+  };
+
+  const updated = await Order.findByIdAndUpdate(
+    order._id,
+    {
+      ...(Object.keys(update).length ? { $set: update } : {}),
+      $push: { trackingEvents: eventEntry },
+    },
+    { new: true }
+  );
+
+  if (mappedStatus && ['shipped', 'out_for_delivery', 'delivered'].includes(mappedStatus) && order.user) {
+    await Notification.create({
+      userId: order.user,
+      title:
+        mappedStatus === 'delivered'
+          ? 'Order Delivered'
+          : mappedStatus === 'out_for_delivery'
+          ? 'Out for Delivery'
+          : 'Shipment Update',
+      message:
+        eventEntry.description ||
+        `Order #${String(order._id).slice(-6).toUpperCase()} status: ${mappedStatus.replace(/_/g, ' ')}.`,
+      type: 'order',
+      link: '/(tabs)/profile/orderHistory',
+    }).catch(() => {});
+  }
+
+  return updated;
 }
 
 export default {
@@ -244,8 +743,11 @@ export default {
   getAddressByUserId,
   getOrderById,
   getOrderHistory,
+  quoteCart,
   checkout,
+  releasePendingOrder,
   cancelOrder,
+  processCourierWebhook,
   getCoupons,
   validateCoupon,
   getProductReviews,

@@ -59,6 +59,26 @@ const initiateMerchandisePayment = async (req, res) => {
     }
 };
 
+const confirmMerchandisePayment = async (req, res) => {
+    const log = createRequestLogger(req);
+    try {
+        const errors = validationResult(req);
+        if (!errors.isEmpty()) {
+            return res.status(400).json(errorResponse({
+                message: 'Invalid order confirmation request',
+                errors: errors.array()
+            }, 400));
+        }
+        const order = await paymentService.confirmMerchandisePayment(req.user.userId, req.body.orderId);
+        return res.status(200).json(successResponse(order, 'Order payment confirmed.', 200));
+    } catch (error) {
+        log.error(`Error confirming merchandise payment: ${error.message}`);
+        return res.status(error.status || 500).json(errorResponse({
+            message: error.message || 'Failed to confirm merchandise payment.'
+        }, error.status || 500));
+    }
+};
+
 const handleWebhook = async (req, res) => {
     const log = createRequestLogger(req);
     log.info('Handling webhook', { eventType: req.body.type });
@@ -136,6 +156,7 @@ const initiateRefund = async (req, res) => {
 export default {
     initiateSubscriptionPayment,
     initiateMerchandisePayment,
+    confirmMerchandisePayment,
     handleWebhook,
     getTransaction,
     initiateRefund

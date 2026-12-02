@@ -25,6 +25,15 @@ router.post(
 );
 
 router.post(
+    '/confirm-order',
+    [
+        check('orderId', 'Valid Order ID is required').isMongoId(),
+    ],
+    authorizeUser,
+    paymentController.confirmMerchandisePayment
+);
+
+router.post(
     '/webhook',
     express.raw({ type: 'application/json' }),
     paymentController.handleWebhook

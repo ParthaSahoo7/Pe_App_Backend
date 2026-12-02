@@ -36,6 +36,15 @@ import MediaVariant from '../../models/MediaVariant.js';
 import Order from '../../models/Order.js';
 import Payment from '../../models/Payment.js';
 import Coupon from '../../models/Coupon.js';
+import CourierIntegration from '../../models/CourierIntegration.js';
+import {
+  buildCarrierTrackingUrl,
+  dispatchViaCourier,
+  ensureDefaultCouriers,
+  formatCourierForAdmin,
+  sanitizeCourierEndpointUrl,
+  testCourierConnection,
+} from '../store/courierService.js';
 import Subscription from '../../models/Subscription.js';
 import Audit from '../../models/AuditEvent.js';
 import HeroBanner from '../../models/HeroBanner.js';
@@ -1084,52 +1093,275 @@ router.get('/orders/:id', action(async (req, res) => {
 
 router.patch('/orders/:id', action(async (req, res) => {
   const orderId = id(req.params.id);
-  const { status, trackingNumber, carrier, trackingUrl } = req.body;
-  if (!['paid', 'shipped', 'delivered', 'cancelled', 'refunded'].includes(status)) {
+  const {
+    status,
+    trackingNumber,
+    carrier,
+    trackingUrl,
+    estimatedDeliveryAt,
+    adminNotes,
+    location,
+    statusNote,
+    courierProvider,
+  } = req.body;
+  const ALLOWED_STATUSES = ['paid', 'processing', 'shipped', 'out_for_delivery', 'delivered', 'cancelled', 'refunded'];
+  if (!ALLOWED_STATUSES.includes(status)) {
     throw httpError(400, 'Invalid fulfillment status.');
   }
-  if (status === 'shipped' && (typeof trackingNumber !== 'string' || !trackingNumber.trim() || trackingNumber.length > 200)) {
-    throw httpError(400, 'Tracking number is required when shipping an order.');
+  if (
+    ['shipped', 'out_for_delivery'].includes(status) &&
+    trackingNumber !== undefined &&
+    (typeof trackingNumber !== 'string' || trackingNumber.length > 200)
+  ) {
+    throw httpError(400, 'Invalid tracking number.');
   }
 
-  const order = await audited(req, 'order.fulfill', orderId, ['status', 'trackingNumber', 'carrier'], async session => {
-    const existing = await Order.findById(orderId).session(session);
-    if (!existing) throw httpError(404, 'Order not found.');
+  const order = await audited(
+    req,
+    'order.fulfill',
+    orderId,
+    ['status', 'trackingNumber', 'carrier', 'trackingUrl', 'courierProvider'],
+    async (session) => {
+      const existing = await Order.findById(orderId).session(session);
+      if (!existing) throw httpError(404, 'Order not found.');
 
-    if (status === 'cancelled') {
-      await releaseInventory(orderId, 'cancelled', session);
+      const resolvedTracking =
+        trackingNumber !== undefined ? String(trackingNumber).trim() : existing.trackingNumber || '';
+      if (status === 'shipped' && !resolvedTracking) {
+        throw httpError(400, 'Tracking number is required when marking an order as shipped.');
+      }
+
+      if (status === 'cancelled') {
+        await releaseInventory(orderId, 'cancelled', session);
+      }
+
+      const updateFields = { status };
+      if (trackingNumber !== undefined) updateFields.trackingNumber = resolvedTracking;
+      if (carrier !== undefined) updateFields.carrier = String(carrier).trim();
+      if (courierProvider !== undefined) updateFields.courierProvider = String(courierProvider).trim().toLowerCase();
+      if (adminNotes !== undefined) updateFields.adminNotes = String(adminNotes).slice(0, 2000);
+      if (estimatedDeliveryAt !== undefined) {
+        updateFields.estimatedDeliveryAt = estimatedDeliveryAt ? new Date(estimatedDeliveryAt) : null;
+      }
+
+      const resolvedCarrier =
+        updateFields.carrier !== undefined ? updateFields.carrier : existing.carrier || 'USPS';
+      if (trackingUrl !== undefined || resolvedTracking) {
+        const providerDoc = await CourierIntegration.findOne({
+          providerKey: updateFields.courierProvider || existing.courierProvider || 'manual',
+        }).lean();
+        updateFields.trackingUrl = buildCarrierTrackingUrl({
+          carrier: resolvedCarrier,
+          trackingNumber: resolvedTracking,
+          explicitUrl: trackingUrl !== undefined ? trackingUrl : existing.trackingUrl,
+          template: providerDoc?.config?.trackingUrlTemplate,
+        });
+      }
+
+      const now = new Date();
+      if (status === 'processing' && !existing.packedAt) updateFields.packedAt = now;
+      if (status === 'shipped' && !existing.shippedAt) updateFields.shippedAt = now;
+      if (status === 'out_for_delivery' && !existing.outForDeliveryAt) updateFields.outForDeliveryAt = now;
+      if (status === 'delivered' && !existing.deliveredAt) updateFields.deliveredAt = now;
+      if (status === 'cancelled' && !existing.cancelledAt) updateFields.cancelledAt = now;
+
+      const STATUS_LABELS = {
+        paid: 'Payment Confirmed',
+        processing: 'Order Packed & Preparing Dispatch',
+        shipped: `Shipped via ${resolvedCarrier || 'Courier'}`,
+        out_for_delivery: 'Out for Delivery',
+        delivered: 'Delivered',
+        cancelled: 'Order Canceled',
+        refunded: 'Order Refunded',
+      };
+
+      const timelineEvent = {
+        status,
+        title: STATUS_LABELS[status] || status,
+        description:
+          (typeof statusNote === 'string' && statusNote.trim()) ||
+          (status === 'shipped' && resolvedTracking
+            ? `Tracking #${resolvedTracking}${resolvedCarrier ? ` (${resolvedCarrier})` : ''}`
+            : ''),
+        location: typeof location === 'string' ? location.trim() : '',
+        source: 'admin',
+        timestamp: now,
+      };
+
+      const item = await Order.findByIdAndUpdate(
+        orderId,
+        {
+          $set: updateFields,
+          $push: { trackingEvents: timelineEvent },
+        },
+        { new: true, runValidators: true, session }
+      )
+        .populate('user', 'username email')
+        .populate('items.product', 'name price images category');
+
+      if (['processing', 'shipped', 'out_for_delivery', 'delivered'].includes(status) && existing.user) {
+        const shortId = String(orderId).slice(-6).toUpperCase();
+        const notifyTitles = {
+          processing: 'Order Packed 📦',
+          shipped: 'Order Shipped 🚚',
+          out_for_delivery: 'Out for Delivery 📍',
+          delivered: 'Order Delivered 🎉',
+        };
+        const notifyMessages = {
+          processing: `Your order #${shortId} is packed and getting ready to ship.`,
+          shipped: `Your order #${shortId} was shipped via ${resolvedCarrier}. Tracking: ${resolvedTracking}`,
+          out_for_delivery: `Your order #${shortId} is out for delivery today.`,
+          delivered: `Your order #${shortId} has been delivered!`,
+        };
+        await Notification.create({
+          userId: existing.user,
+          title: notifyTitles[status] || 'Order Update',
+          message: notifyMessages[status],
+          type: 'order',
+          link: '/(tabs)/profile/orderHistory',
+        }).catch(() => {});
+      }
+
+      return item;
     }
+  );
 
-    const updateFields = { status };
-    if (trackingNumber !== undefined) updateFields.trackingNumber = trackingNumber.trim();
-    if (carrier !== undefined) updateFields.carrier = carrier.trim();
-    if (trackingUrl !== undefined) updateFields.trackingUrl = trackingUrl.trim();
+  res.json({ data: order });
+}));
 
-    const item = await Order.findByIdAndUpdate(
+router.post('/orders/:id/tracking-event', action(async (req, res) => {
+  const orderId = id(req.params.id);
+  const { title, description = '', location = '', status } = req.body;
+  if (typeof title !== 'string' || !title.trim()) {
+    throw httpError(400, 'Checkpoint title is required.');
+  }
+  const existing = await Order.findById(orderId);
+  if (!existing) throw httpError(404, 'Order not found.');
+
+  const eventStatus = status && ['processing', 'shipped', 'out_for_delivery', 'delivered'].includes(status)
+    ? status
+    : existing.status;
+
+  const updateFields = {};
+  if (eventStatus !== existing.status) {
+    updateFields.status = eventStatus;
+    const now = new Date();
+    if (eventStatus === 'shipped' && !existing.shippedAt) updateFields.shippedAt = now;
+    if (eventStatus === 'out_for_delivery' && !existing.outForDeliveryAt) updateFields.outForDeliveryAt = now;
+    if (eventStatus === 'delivered' && !existing.deliveredAt) updateFields.deliveredAt = now;
+  }
+
+  const order = await audited(req, 'order.tracking_event', orderId, ['trackingEvents'], async (session) => {
+    return Order.findByIdAndUpdate(
       orderId,
-      { $set: updateFields },
-      { new: true, runValidators: true, session }
+      {
+        ...(Object.keys(updateFields).length ? { $set: updateFields } : {}),
+        $push: {
+          trackingEvents: {
+            status: eventStatus,
+            title: title.trim().slice(0, 140),
+            description: String(description || '').trim().slice(0, 500),
+            location: String(location || '').trim().slice(0, 140),
+            source: 'admin',
+            timestamp: new Date(),
+          },
+        },
+      },
+      { new: true, session }
     )
       .populate('user', 'username email')
       .populate('items.product', 'name price images category');
-
-    // Notify user in-app
-    if (['shipped', 'delivered'].includes(status) && existing.user) {
-      const carrierName = updateFields.carrier || existing.carrier || 'Carrier';
-      const trackCode = updateFields.trackingNumber || existing.trackingNumber || '';
-      await Notification.create({
-        userId: existing.user,
-        title: status === 'shipped' ? 'Order Shipped 📦' : 'Order Delivered 🎉',
-        message: status === 'shipped'
-          ? `Your order #${String(orderId).slice(-6)} was shipped via ${carrierName}. Tracking: ${trackCode}`
-          : `Your order #${String(orderId).slice(-6)} has been successfully delivered!`,
-        type: 'order',
-        link: '/(tabs)/profile/orderHistory',
-      }).catch(() => {});
-    }
-
-    return item;
   });
+
+  res.json({ data: order });
+}));
+
+router.post('/orders/:id/dispatch-courier', action(async (req, res) => {
+  const orderId = id(req.params.id);
+  const { providerKey, carrier, trackingNumber, trackingUrl, estimatedDeliveryAt, note } = req.body;
+  await ensureDefaultCouriers();
+
+  const existing = await Order.findById(orderId).populate('user', 'username email');
+  if (!existing) throw httpError(404, 'Order not found.');
+  if (!['paid', 'processing', 'shipped'].includes(existing.status)) {
+    throw httpError(409, `Order in status "${existing.status}" cannot be dispatched.`);
+  }
+
+  const integration = providerKey
+    ? await CourierIntegration.findOne({ providerKey: String(providerKey).trim().toLowerCase() })
+    : await CourierIntegration.findOne({ isDefault: true, isEnabled: true });
+
+  if (!integration) {
+    throw httpError(404, 'Selected courier integration was not found.');
+  }
+  if (!integration.isEnabled) {
+    throw httpError(409, `${integration.displayName} is currently disabled. Enable it in Courier Integrations first.`);
+  }
+
+  const dispatchResult = await dispatchViaCourier({
+    integration,
+    order: existing,
+    carrier,
+    trackingNumber,
+    trackingUrl,
+  });
+
+  if (!dispatchResult.trackingNumber) {
+    throw httpError(400, 'Tracking number is required to complete shipment dispatch.');
+  }
+
+  const order = await audited(
+    req,
+    'order.dispatch_courier',
+    orderId,
+    ['status', 'courierProvider', 'carrier', 'trackingNumber', 'trackingUrl'],
+    async (session) => {
+      const now = new Date();
+      const updated = await Order.findByIdAndUpdate(
+        orderId,
+        {
+          $set: {
+            status: 'shipped',
+            shippedAt: existing.shippedAt || now,
+            courierProvider: dispatchResult.providerKey,
+            courierShipmentId: dispatchResult.shipmentId || existing.courierShipmentId,
+            shippingLabelUrl: dispatchResult.labelUrl || existing.shippingLabelUrl,
+            carrier: dispatchResult.carrier,
+            trackingNumber: dispatchResult.trackingNumber,
+            trackingUrl: dispatchResult.trackingUrl,
+            ...(estimatedDeliveryAt !== undefined
+              ? { estimatedDeliveryAt: estimatedDeliveryAt ? new Date(estimatedDeliveryAt) : null }
+              : {}),
+          },
+          $push: {
+            trackingEvents: {
+              status: 'shipped',
+              title: `Dispatched via ${dispatchResult.carrier}`,
+              description:
+                (typeof note === 'string' && note.trim()) ||
+                `Tracking #${dispatchResult.trackingNumber} assigned (${integration.displayName}).`,
+              source: dispatchResult.providerKey === 'manual' ? 'admin' : 'courier',
+              timestamp: now,
+            },
+          },
+        },
+        { new: true, session }
+      )
+        .populate('user', 'username email')
+        .populate('items.product', 'name price images category');
+
+      if (existing.user) {
+        await Notification.create({
+          userId: existing.user._id || existing.user,
+          title: 'Order Shipped 🚚',
+          message: `Your order #${String(orderId).slice(-6).toUpperCase()} was dispatched via ${dispatchResult.carrier}. Tracking: ${dispatchResult.trackingNumber}`,
+          type: 'order',
+          link: '/(tabs)/profile/orderHistory',
+        }).catch(() => {});
+      }
+      return updated;
+    }
+  );
 
   res.json({ data: order });
 }));
@@ -1180,7 +1412,7 @@ router.post('/orders/:id/refund', action(async (req, res) => {
 
   res.json({ data: order, refund: refundData });
 }));
-router.post('/orders/:id/notify',action(async(req,res)=>{const order=await Order.findById(id(req.params.id));if(!order||!['shipped','delivered'].includes(order.status))throw httpError(409,'Order is not shipped or delivered.');res.json({data:await queuePush({eventKey:`order:${order.id}:${order.status}`,category:'orders',subtitle:`Order ${order.status.toUpperCase()}`,title:'Order update',body:'Open Music Collision Radio to view your order status.',ctaLabel:'View Order',data:{type:'orders'},userId:order.user})});}));
+router.post('/orders/:id/notify',action(async(req,res)=>{const order=await Order.findById(id(req.params.id));if(!order||!['processing','shipped','out_for_delivery','delivered'].includes(order.status))throw httpError(409,'Order is not ready for a shipping update push.');res.json({data:await queuePush({eventKey:`order:${order.id}:${order.status}`,category:'orders',subtitle:`Order ${order.status.replace(/_/g,' ').toUpperCase()}`,title:'Order update',body:`Order #${String(order.id).slice(-6).toUpperCase()} status updated to ${order.status.replace(/_/g,' ')}.`,ctaLabel:'View Order',data:{type:'orders'},userId:order.user})});}));
 router.post('/media/:id/announce',action(async(req,res)=>{if(process.env.PUSH_ENABLED!=='true')throw httpError(503,'Notifications are awaiting developer setup.');const media=await Media.findOne({_id:id(req.params.id),...publicMedia()});if(!media)throw httpError(409,'Publish an available title first.');res.json({data:await queuePush({artistIds:(await ReleaseArtist.find({media:media._id,isActive:true}).select('_id').lean()).map(x=>x._id),eventKey:`release:${media.id}`,category:'releases',subtitle:'New Drop',title:media.title||'New release',body:`${media.title||'A new title'} is now streaming on Music Collision Radio.`,imageUrl:media.thumbnailUrl||'',ctaLabel:'Listen Now',data:{type:'media',id:media.id}})});}));
 router.get('/users',action(async(req,res)=>{
  const users=await User.find({isDeleted:{$ne:true}}).select('username email role isEmailVerified isBan isDeactivated createdAt updatedAt').sort({createdAt:-1}).limit(100).lean();
@@ -2010,6 +2242,139 @@ router.delete('/coupons/:id', action(async (req, res) => {
     return deleted;
   });
   res.json({ data: { deleted: true, couponId } });
+}));
+
+// Pluggable Courier & Logistics Integrations
+router.get('/couriers', action(async (_req, res) => {
+  await ensureDefaultCouriers();
+  const list = await CourierIntegration.find().sort({ isDefault: -1, isBuiltIn: -1, displayName: 1 }).lean();
+  res.json({ data: list.map(formatCourierForAdmin) });
+}));
+
+router.put('/couriers/:providerKey', action(async (req, res) => {
+  await ensureDefaultCouriers();
+  const providerKey = String(req.params.providerKey || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '');
+  if (!providerKey || providerKey.length > 60) {
+    throw httpError(400, 'Invalid provider key (letters, numbers, hyphens, underscores only).');
+  }
+
+  const existing = await CourierIntegration.findOne({ providerKey });
+  const {
+    displayName,
+    description,
+    isEnabled,
+    isDefault,
+    mode,
+    config = {},
+    credentials = {},
+  } = req.body;
+
+  if (!existing && (!displayName || !String(displayName).trim())) {
+    throw httpError(400, 'Display name is required for a new courier integration.');
+  }
+
+  const cleanConfig = {
+    endpointUrl:
+      config.endpointUrl !== undefined
+        ? sanitizeCourierEndpointUrl(config.endpointUrl)
+        : existing?.config?.endpointUrl || '',
+    authHeaderName:
+      config.authHeaderName !== undefined
+        ? String(config.authHeaderName).trim() || 'Authorization'
+        : existing?.config?.authHeaderName || 'Authorization',
+    authPrefix:
+      config.authPrefix !== undefined
+        ? String(config.authPrefix).trim()
+        : existing?.config?.authPrefix ?? 'Bearer',
+    trackingUrlTemplate:
+      config.trackingUrlTemplate !== undefined
+        ? String(config.trackingUrlTemplate).trim()
+        : existing?.config?.trackingUrlTemplate || '',
+    defaultCarrier:
+      config.defaultCarrier !== undefined
+        ? String(config.defaultCarrier).trim()
+        : existing?.config?.defaultCarrier || '',
+    accountNumber:
+      config.accountNumber !== undefined
+        ? String(config.accountNumber).trim()
+        : existing?.config?.accountNumber || '',
+  };
+
+  const cleanCredentials = {
+    apiKey:
+      typeof credentials.apiKey === 'string' && credentials.apiKey.trim() && !credentials.apiKey.startsWith('••••')
+        ? credentials.apiKey.trim()
+        : credentials.clearApiKey
+        ? ''
+        : existing?.credentials?.apiKey || '',
+    apiSecret:
+      typeof credentials.apiSecret === 'string' && credentials.apiSecret.trim() && !credentials.apiSecret.startsWith('••••')
+        ? credentials.apiSecret.trim()
+        : credentials.clearApiSecret
+        ? ''
+        : existing?.credentials?.apiSecret || '',
+    webhookSecret:
+      typeof credentials.webhookSecret === 'string' && credentials.webhookSecret.trim() && !credentials.webhookSecret.startsWith('••••')
+        ? credentials.webhookSecret.trim()
+        : credentials.clearWebhookSecret
+        ? ''
+        : existing?.credentials?.webhookSecret || '',
+  };
+
+  const nextEnabled = isEnabled !== undefined ? Boolean(isEnabled) : existing ? existing.isEnabled : true;
+  const nextDefault = isDefault !== undefined ? Boolean(isDefault) && nextEnabled : existing?.isDefault || false;
+
+  if (nextDefault) {
+    await CourierIntegration.updateMany({ providerKey: { $ne: providerKey } }, { $set: { isDefault: false } });
+  }
+
+  const saved = await CourierIntegration.findOneAndUpdate(
+    { providerKey },
+    {
+      $set: {
+        displayName: displayName ? String(displayName).trim() : existing?.displayName || providerKey,
+        description: description !== undefined ? String(description).trim() : existing?.description || '',
+        isEnabled: nextEnabled,
+        isDefault: nextDefault,
+        mode: mode === 'live' ? 'live' : 'sandbox',
+        config: cleanConfig,
+        credentials: cleanCredentials,
+      },
+      $setOnInsert: { isBuiltIn: false },
+    },
+    { upsert: true, new: true, runValidators: true }
+  );
+
+  res.json({ data: formatCourierForAdmin(saved) });
+}));
+
+router.post('/couriers/:providerKey/test', action(async (req, res) => {
+  await ensureDefaultCouriers();
+  const providerKey = String(req.params.providerKey || '').trim().toLowerCase();
+  const integration = await CourierIntegration.findOne({ providerKey });
+  if (!integration) throw httpError(404, 'Courier integration not found.');
+
+  const result = await testCourierConnection(integration);
+  integration.lastTestedAt = new Date();
+  integration.lastTestStatus = result.ok ? 'ok' : 'failed';
+  integration.lastTestMessage = result.message;
+  await integration.save();
+
+  res.json({ data: { ...result, courier: formatCourierForAdmin(integration) } });
+}));
+
+router.delete('/couriers/:providerKey', action(async (req, res) => {
+  const providerKey = String(req.params.providerKey || '').trim().toLowerCase();
+  const existing = await CourierIntegration.findOne({ providerKey });
+  if (!existing) throw httpError(404, 'Courier integration not found.');
+  if (existing.isBuiltIn) {
+    throw httpError(400, 'Built-in courier templates cannot be deleted; disable them instead.');
+  }
+  await CourierIntegration.deleteOne({ _id: existing._id });
+  res.json({ data: { deleted: true, providerKey } });
 }));
 
 export default router;

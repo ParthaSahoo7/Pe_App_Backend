@@ -161,6 +161,21 @@ const getCartController = async (req, res) => {
   }
 };
 
+// checkout quote controller
+const quoteCartController = async (req, res) => {
+  const log = createRequestLogger(req);
+  try {
+    const quote = await storeService.quoteCart(req.user.userId, {
+      addressId: req.body?.addressId,
+      couponCode: req.body?.couponCode,
+    });
+    return res.status(200).json(successResponse(quote, "Quote calculated", 200));
+  } catch (error) {
+    log.error("Error quoting cart", { error: error.message });
+    return res.status(error.status || 500).json(errorResponse({ message: error.message }, error.status || 500));
+  }
+};
+
 // checkout controller
 const checkoutController = async (req, res) => {
   const log = createRequestLogger(req);
@@ -281,6 +296,37 @@ const cancelOrderController = async (req, res) => {
   }
 };
 
+// release pending unpaid order & restore cart controller
+const releasePendingOrderController = async (req, res) => {
+  const log = createRequestLogger(req);
+  try {
+    const result = await storeService.releasePendingOrder(req.params.orderId, req.user.userId, {
+      reason: req.body?.reason || "Payment canceled or did not complete",
+      restoreCart: req.body?.restoreCart !== false,
+    });
+    return res.status(200).json(successResponse(result, "Pending order released", 200));
+  } catch (error) {
+    log.error("Error releasing pending order", { error: error.message });
+    return res.status(error.status || 500).json(errorResponse({ message: error.message }, error.status || 500));
+  }
+};
+
+// courier webhook receiver
+const courierWebhookController = async (req, res) => {
+  const log = createRequestLogger(req);
+  try {
+    const updated = await storeService.processCourierWebhook(
+      req.params.providerKey,
+      req.body,
+      req.headers
+    );
+    return res.status(200).json(successResponse({ orderId: updated._id, status: updated.status }, "Webhook processed", 200));
+  } catch (error) {
+    log.warn("Courier webhook rejected", { error: error.message });
+    return res.status(error.status || 400).json(errorResponse({ message: error.message }, error.status || 400));
+  }
+};
+
 export default {
   createProductController,
   updateProductController,
@@ -290,7 +336,10 @@ export default {
   addToCartController,
   removeFromCartController,
   getCartController,
+  quoteCartController,
   checkoutController,
+  releasePendingOrderController,
+  courierWebhookController,
   getOrderHistoryController,
   getOrderByIdController,
   cancelOrderController,
