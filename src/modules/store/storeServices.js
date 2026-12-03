@@ -23,6 +23,7 @@ import {
   buildCarrierTrackingUrl,
   normalizeExternalOrderStatus,
 } from './courierService.js';
+import { loadStoreSettings, quoteOrder } from './taxService.js';
 
 const fields = (data) =>
   Object.fromEntries(
@@ -266,6 +267,18 @@ const checkout = async (user, { addressId, checkoutKey, couponCode }) => {
   if (existing) return existing;
   if (process.env.COMMERCE_ENABLED === 'false') throw httpError(503, 'Checkout is disabled.');
 
+  const storeSettings = await loadStoreSettings();
+  if (storeSettings?.storePaused) {
+    throw httpError(
+      503,
+      storeSettings.storePauseMessage || 'Store checkout is temporarily paused.'
+    );
+  }
+  const reservationMinutes = Math.max(
+    5,
+    Math.min(180, Number(storeSettings?.orderReservationMinutes) || 30)
+  );
+
   await releaseExpiredPendingOrders(user);
 
   const session = await mongoose.startSession();
@@ -309,7 +322,6 @@ const checkout = async (user, { addressId, checkoutKey, couponCode }) => {
       );
 
       // A server-side quote provider must be configured; client-supplied tax/shipping are never trusted.
-      const { quoteOrder } = await import('./taxService.js');
       const {
         taxCents,
         taxEnabled,
@@ -338,7 +350,7 @@ const checkout = async (user, { addressId, checkoutKey, couponCode }) => {
             taxCalculationId: calculationId,
             totalAmount,
             addressSnapshot: address,
-            reservationExpiresAt: new Date(Date.now() + 30 * 60_000),
+            reservationExpiresAt: new Date(Date.now() + reservationMinutes * 60_000),
             trackingEvents: [
               {
                 status: 'pending',
@@ -542,8 +554,24 @@ const validateCoupon = async (code, subtotal) => {
 };
 
 const getProductReviews = async (productId) => {
-  return ProductReview.find({ productId }).sort({ createdAt: -1 }).limit(50).lean();
+  return ProductReview.find({ productId, isHidden: { $ne: true } })
+    .sort({ createdAt: -1 })
+    .limit(50)
+    .lean();
 };
+
+export async function recalculateProductRating(productId) {
+  const visibleReviews = await ProductReview.find({ productId, isHidden: { $ne: true } });
+  const reviewsCount = visibleReviews.length;
+  const avgRating =
+    reviewsCount > 0
+      ? Number(
+          (visibleReviews.reduce((sum, r) => sum + r.rating, 0) / reviewsCount).toFixed(1)
+        )
+      : 5.0;
+  await Product.findByIdAndUpdate(productId, { $set: { rating: avgRating, reviewsCount } });
+  return { avgRating, reviewsCount };
+}
 
 const addProductReview = async (userId, { productId, rating, comment, photos = [] }) => {
   const numericRating = Number(rating);
@@ -571,14 +599,7 @@ const addProductReview = async (userId, { productId, rating, comment, photos = [
     verifiedPurchase: true,
   });
 
-  const allReviews = await ProductReview.find({ productId });
-  const reviewsCount = allReviews.length;
-  const avgRating =
-    reviewsCount > 0
-      ? Number((allReviews.reduce((sum, r) => sum + r.rating, 0) / reviewsCount).toFixed(1))
-      : 5.0;
-
-  await Product.findByIdAndUpdate(productId, { $set: { rating: avgRating, reviewsCount } });
+  await recalculateProductRating(productId);
 
   if (profile) {
     const nextPoints = (profile.loyaltyPoints || 100) + 50;
@@ -606,6 +627,21 @@ export async function cancelOrder(orderId, userId, reason = 'User requested canc
       400,
       'Order has already been shipped. Please contact support for a return once delivered.'
     );
+  }
+
+  const storeSettings = await loadStoreSettings();
+  if (!storeSettings?.customerSelfCancelEnabled) {
+    throw httpError(403, 'Self-service order cancellation is disabled. Please contact support.');
+  }
+  const windowMins = Number(storeSettings?.selfCancelWindowMinutes ?? 60);
+  if (order.status === 'paid' && windowMins > 0 && order.paidAt) {
+    const elapsedMins = (Date.now() - new Date(order.paidAt).getTime()) / 60_000;
+    if (elapsedMins > windowMins) {
+      throw httpError(
+        409,
+        `Orders can only be self-cancelled within ${windowMins} minutes of payment.`
+      );
+    }
   }
 
   let finalStatus = 'cancelled';

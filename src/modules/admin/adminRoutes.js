@@ -27,6 +27,18 @@ import express from 'express';
 import mongoose from 'mongoose';
 import authorizeUser,{requireRole} from '../../middlewares/authorizeUser.js';
 import Media from '../../models/Media.js';
+import ProductReview from '../../models/ProductReview.js';
+import Session from '../../models/Session.js';
+import transporter from '../../utils/emailTransporter.js';
+import { recalculateProductRating } from '../store/storeServices.js';
+import { escapeRegex } from './analyticsHelpers.js';
+import {
+  ALLOWED_ADMIN_PERMISSIONS,
+  formatOrdersCsv,
+  getSystemDiagnostics,
+  loadPlatformSettings,
+  updatePlatformSettings,
+} from './platformConfigService.js';
 import {
   ALLOWED_PLAN_NAMES,
   BOOLEAN_CAPABILITY_KEYS,
@@ -1055,24 +1067,32 @@ router.put('/plans/:id', action(async (req, res) => {
   });
   res.json({ data: result });
 }));
-router.get('/orders', action(async (req, res) => {
-  const { status, search, limit = 100 } = req.query;
+function buildOrdersFilter(queryParams = {}) {
+  const { status, search } = queryParams;
   const filter = {};
   if (status && status !== 'all') {
     filter.status = status;
   }
-  if (search && search.trim()) {
-    const term = search.trim();
+  if (search && String(search).trim()) {
+    const term = String(search).trim();
     if (mongoose.isValidObjectId(term)) {
       filter.$or = [{ _id: id(term) }, { user: id(term) }];
     } else {
+      const safeRegex = new RegExp(escapeRegex(term), 'i');
       filter.$or = [
-        { trackingNumber: { $regex: term, $options: 'i' } },
-        { 'addressSnapshot.city': { $regex: term, $options: 'i' } },
-        { 'addressSnapshot.street': { $regex: term, $options: 'i' } },
+        { trackingNumber: safeRegex },
+        { 'addressSnapshot.name': safeRegex },
+        { 'addressSnapshot.city': safeRegex },
+        { 'addressSnapshot.street': safeRegex },
       ];
     }
   }
+  return filter;
+}
+
+router.get('/orders', action(async (req, res) => {
+  const { limit = 100 } = req.query;
+  const filter = buildOrdersFilter(req.query);
 
   const orders = await Order.find(filter)
     .populate('user', 'username email')
@@ -1082,6 +1102,24 @@ router.get('/orders', action(async (req, res) => {
     .lean();
 
   res.json({ data: orders });
+}));
+
+router.get('/orders/export', action(async (req, res) => {
+  const filter = buildOrdersFilter(req.query);
+  const orders = await Order.find(filter)
+    .populate('user', 'username email')
+    .populate('items.product', 'name price')
+    .sort({ createdAt: -1 })
+    .limit(2000)
+    .lean();
+
+  const csv = formatOrdersCsv(orders);
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="orders-export-${new Date().toISOString().slice(0, 10)}.csv"`
+  );
+  res.status(200).send(csv);
 }));
 
 router.get('/orders/:id', action(async (req, res) => {
@@ -1417,7 +1455,7 @@ router.post('/orders/:id/refund', action(async (req, res) => {
 router.post('/orders/:id/notify',action(async(req,res)=>{const order=await Order.findById(id(req.params.id));if(!order||!['processing','shipped','out_for_delivery','delivered'].includes(order.status))throw httpError(409,'Order is not ready for a shipping update push.');res.json({data:await queuePush({eventKey:`order:${order.id}:${order.status}`,category:'orders',subtitle:`Order ${order.status.replace(/_/g,' ').toUpperCase()}`,title:'Order update',body:`Order #${String(order.id).slice(-6).toUpperCase()} status updated to ${order.status.replace(/_/g,' ')}.`,ctaLabel:'View Order',data:{type:'orders'},userId:order.user})});}));
 router.post('/media/:id/announce',action(async(req,res)=>{if(process.env.PUSH_ENABLED!=='true')throw httpError(503,'Notifications are awaiting developer setup.');const media=await Media.findOne({_id:id(req.params.id),...publicMedia()});if(!media)throw httpError(409,'Publish an available title first.');res.json({data:await queuePush({artistIds:(await ReleaseArtist.find({media:media._id,isActive:true}).select('_id').lean()).map(x=>x._id),eventKey:`release:${media.id}`,category:'releases',subtitle:'New Drop',title:media.title||'New release',body:`${media.title||'A new title'} is now streaming on Music Collision Radio.`,imageUrl:media.thumbnailUrl||'',ctaLabel:'Listen Now',data:{type:'media',id:media.id}})});}));
 router.get('/users',action(async(req,res)=>{
- const users=await User.find({isDeleted:{$ne:true}}).select('username email role isEmailVerified isBan isDeactivated createdAt updatedAt').sort({createdAt:-1}).limit(100).lean();
+ const users=await User.find({isDeleted:{$ne:true}}).select('username email role adminPermissions isEmailVerified isBan isDeactivated createdAt updatedAt').sort({createdAt:-1}).limit(150).lean();
  res.json({data:users});
 }));
 router.patch('/users/:id',action(async(req,res)=>{
@@ -2404,6 +2442,12 @@ router.put('/store-settings', action(async (req, res) => {
     taxLabel,
     taxMode,
     taxRatePercent,
+    storePaused,
+    storePauseMessage,
+    orderReservationMinutes,
+    lowStockThreshold,
+    customerSelfCancelEnabled,
+    selfCancelWindowMinutes,
   } = req.body;
 
   const patch = {};
@@ -2446,6 +2490,34 @@ router.put('/store-settings', action(async (req, res) => {
     }
     patch.taxRatePercent = Number(rateVal.toFixed(3));
   }
+  if (storePaused !== undefined) patch.storePaused = Boolean(storePaused);
+  if (storePauseMessage !== undefined) {
+    patch.storePauseMessage = String(storePauseMessage || '').trim().slice(0, 300);
+  }
+  if (orderReservationMinutes !== undefined) {
+    const mins = Math.round(Number(orderReservationMinutes));
+    if (!Number.isFinite(mins) || mins < 5 || mins > 180) {
+      throw httpError(400, 'Order reservation timeout must be between 5 and 180 minutes.');
+    }
+    patch.orderReservationMinutes = mins;
+  }
+  if (lowStockThreshold !== undefined) {
+    const low = Math.round(Number(lowStockThreshold));
+    if (!Number.isFinite(low) || low < 0 || low > 500) {
+      throw httpError(400, 'Low-stock threshold must be between 0 and 500.');
+    }
+    patch.lowStockThreshold = low;
+  }
+  if (customerSelfCancelEnabled !== undefined) {
+    patch.customerSelfCancelEnabled = Boolean(customerSelfCancelEnabled);
+  }
+  if (selfCancelWindowMinutes !== undefined) {
+    const cancelMins = Math.round(Number(selfCancelWindowMinutes));
+    if (!Number.isFinite(cancelMins) || cancelMins < 0 || cancelMins > 10080) {
+      throw httpError(400, 'Self-cancel window must be between 0 and 10080 minutes.');
+    }
+    patch.selfCancelWindowMinutes = cancelMins;
+  }
 
   const updated = await audited(
     req,
@@ -2462,6 +2534,211 @@ router.put('/store-settings', action(async (req, res) => {
   );
 
   res.json({ data: updated });
+}));
+
+// Platform Settings (Maintenance, App Version Gate, Feature Flags, Legal, Content/Radio Policies)
+router.get('/platform-settings', action(async (_req, res) => {
+  const settings = await loadPlatformSettings();
+  res.json({ data: settings });
+}));
+
+router.patch('/platform-settings', action(async (req, res) => {
+  const current = await loadPlatformSettings();
+  const updated = await audited(
+    req,
+    'platform_settings.update',
+    current._id || new mongoose.Types.ObjectId(),
+    Object.keys(req.body || {}),
+    async () => updatePlatformSettings(req.body)
+  );
+  res.json({ data: updated });
+}));
+
+// Service Diagnostics & Self-Testing
+router.get('/diagnostics', action(async (_req, res) => {
+  const diagnostics = await getSystemDiagnostics();
+  res.json({ data: diagnostics });
+}));
+
+router.post('/diagnostics/test-email', action(async (req, res) => {
+  if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
+    throw httpError(503, 'SMTP credentials (EMAIL_USER / EMAIL_PASS) are not configured.');
+  }
+  const adminUser = await User.findById(req.user.userId).select('email username').lean();
+  const recipient = String(req.body?.email || adminUser?.email || '').trim();
+  if (!recipient || !recipient.includes('@')) {
+    throw httpError(400, 'Valid recipient email is required.');
+  }
+  await transporter.sendMail({
+    from: `"Music Collision Radio Admin" <${process.env.EMAIL_USER}>`,
+    to: recipient,
+    subject: 'Music Collision Radio — Admin SMTP Diagnostic Test',
+    text: `Hello ${adminUser?.username || 'Admin'}, your SMTP email pipeline is working properly (${new Date().toISOString()}).`,
+  });
+  res.json({ data: { sent: true, recipient } });
+}));
+
+router.post('/diagnostics/test-push', action(async (req, res) => {
+  if (process.env.PUSH_ENABLED !== 'true') {
+    throw httpError(503, 'Push notifications are disabled on the backend (PUSH_ENABLED != true).');
+  }
+  const targetUserId = req.body?.userId && mongoose.isValidObjectId(req.body.userId)
+    ? req.body.userId
+    : req.user.userId;
+  const queued = await queuePush({
+    eventKey: `diag:${targetUserId}:${Date.now()}`,
+    category: 'system',
+    subtitle: 'Diagnostic Test',
+    title: 'Admin Push Test',
+    body: 'Push delivery from Music Collision Radio Admin Portal succeeded.',
+    ctaLabel: 'Open App',
+    data: { type: 'home' },
+    userId: targetUserId,
+  });
+  await deliverPushes();
+  res.json({ data: { dispatched: true, queuedCount: queued?.queued || 0 } });
+}));
+
+// Product Reviews Moderation
+router.get('/reviews', action(async (req, res) => {
+  const { filter = 'all', search = '', limit = 100 } = req.query;
+  const query = {};
+  if (filter === 'hidden') query.isHidden = true;
+  if (filter === 'visible') query.isHidden = { $ne: true };
+  if (search && String(search).trim()) {
+    const safeRegex = new RegExp(escapeRegex(String(search).trim()), 'i');
+    query.$or = [{ comment: safeRegex }, { userName: safeRegex }, { adminReply: safeRegex }];
+  }
+  const reviews = await ProductReview.find(query)
+    .populate('productId', 'name images category')
+    .sort({ createdAt: -1 })
+    .limit(Math.min(parseInt(limit, 10) || 100, 200))
+    .lean();
+  res.json({ data: reviews });
+}));
+
+router.patch('/reviews/:id', action(async (req, res) => {
+  const reviewId = id(req.params.id);
+  const patch = {};
+  if (req.body.isHidden !== undefined) patch.isHidden = Boolean(req.body.isHidden);
+  if (req.body.moderationNote !== undefined) {
+    patch.moderationNote = String(req.body.moderationNote || '').trim().slice(0, 500);
+  }
+  if (req.body.adminReply !== undefined) {
+    const cleanReply = String(req.body.adminReply || '').trim().slice(0, 1000);
+    patch.adminReply = cleanReply;
+    patch.adminRepliedAt = cleanReply ? new Date() : null;
+  }
+
+  const updated = await audited(
+    req,
+    'review.moderate',
+    reviewId,
+    Object.keys(patch),
+    async (session) => {
+      const doc = await ProductReview.findByIdAndUpdate(
+        reviewId,
+        { $set: patch },
+        { new: true, runValidators: true, session }
+      ).populate('productId', 'name images category');
+      if (!doc) throw httpError(404, 'Review not found.');
+      return doc;
+    },
+    { targetType: 'review' }
+  );
+
+  if (updated?.productId?._id || updated?.productId) {
+    await recalculateProductRating(updated.productId._id || updated.productId);
+  }
+  res.json({ data: updated });
+}));
+
+router.delete('/reviews/:id', action(async (req, res) => {
+  const reviewId = id(req.params.id);
+  const removed = await audited(
+    req,
+    'review.delete',
+    reviewId,
+    ['deleted'],
+    async (session) => {
+      const doc = await ProductReview.findByIdAndDelete(reviewId, { session });
+      if (!doc) throw httpError(404, 'Review not found.');
+      return doc;
+    },
+    { targetType: 'review' }
+  );
+  if (removed?.productId) {
+    await recalculateProductRating(removed.productId);
+  }
+  res.json({ data: { deleted: true, _id: reviewId } });
+}));
+
+// Admin Team Permissions & Account Security
+router.patch('/users/:id/permissions', action(async (req, res) => {
+  const targetUserId = id(req.params.id);
+  const rawPerms = Array.isArray(req.body?.adminPermissions) ? req.body.adminPermissions : null;
+  if (!rawPerms) throw httpError(400, 'adminPermissions array is required.');
+  const cleanPerms = [
+    ...new Set(rawPerms.filter((p) => ALLOWED_ADMIN_PERMISSIONS.includes(p))),
+  ];
+  if (cleanPerms.length === 0) {
+    throw httpError(400, 'Select at least one valid admin permission.');
+  }
+
+  const updated = await audited(
+    req,
+    'user.permissions.update',
+    targetUserId,
+    ['adminPermissions'],
+    async (session) => {
+      const user = await User.findOneAndUpdate(
+        { _id: targetUserId, role: 'admin', isDeleted: { $ne: true } },
+        { $set: { adminPermissions: cleanPerms } },
+        { new: true, session }
+      ).select('username email role adminPermissions');
+      if (!user) throw httpError(404, 'Admin user not found.');
+      return user;
+    }
+  );
+  res.json({ data: updated });
+}));
+
+router.post('/account/change-password', action(async (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  if (typeof currentPassword !== 'string' || !currentPassword) {
+    throw httpError(400, 'Current password is required.');
+  }
+  if (typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 128) {
+    throw httpError(400, 'New password must be between 8 and 128 characters.');
+  }
+  const user = await User.findById(req.user.userId);
+  if (!user) throw httpError(404, 'Admin account not found.');
+  const valid = await user.matchPassword(currentPassword);
+  if (!valid) throw httpError(401, 'Current password is incorrect.');
+
+  user.password = newPassword;
+  await user.save();
+  res.json({ data: { changed: true } });
+}));
+
+router.get('/account/sessions', action(async (req, res) => {
+  const sessions = await Session.find({ userId: req.user.userId, isActive: true })
+    .select('deviceInfo ipAddress location createdAt updatedAt')
+    .sort({ updatedAt: -1 })
+    .limit(20)
+    .lean();
+  res.json({ data: sessions });
+}));
+
+router.delete('/account/sessions/:sessionId', action(async (req, res) => {
+  const sessionId = id(req.params.sessionId);
+  const removed = await Session.findOneAndUpdate(
+    { _id: sessionId, userId: req.user.userId },
+    { $set: { isActive: false } },
+    { new: true }
+  );
+  if (!removed) throw httpError(404, 'Session not found.');
+  res.json({ data: { revoked: true, _id: sessionId } });
 }));
 
 export default router;

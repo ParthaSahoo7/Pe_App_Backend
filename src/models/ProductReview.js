@@ -10,6 +10,10 @@ const ProductReviewSchema = new Schema({
   comment: { type: String, required: true, maxlength: 2000 },
   verifiedPurchase: { type: Boolean, default: true },
   photos: [{ type: String }],
+  isHidden: { type: Boolean, default: false, index: true },
+  moderationNote: { type: String, default: '', maxlength: 500 },
+  adminReply: { type: String, default: '', maxlength: 1000 },
+  adminRepliedAt: { type: Date, default: null },
 }, { timestamps: true });
 
 ProductReviewSchema.index({ productId: 1, createdAt: -1 });

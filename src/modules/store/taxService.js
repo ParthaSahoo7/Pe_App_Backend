@@ -14,6 +14,12 @@ export function buildDefaultStoreSettings() {
     taxLabel: 'Estimated Sales Tax',
     taxMode: 'stripe_tax',
     taxRatePercent: 7.5,
+    storePaused: false,
+    storePauseMessage: 'Store checkout is temporarily paused for inventory updates.',
+    orderReservationMinutes: 30,
+    lowStockThreshold: 5,
+    customerSelfCancelEnabled: true,
+    selfCancelWindowMinutes: 60,
   };
 }
 

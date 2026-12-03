@@ -79,6 +79,11 @@ import notificationRoutes from './modules/notification/notificationRoutes.js';
 import profileRoutes from './modules/profile/profileRoutes.js';
 import shareRoutes from './modules/share/shareRoutes.js';
 import wellKnownRoutes from './modules/share/wellKnownRoutes.js';
+import {
+  buildPublicConfig,
+  loadPlatformSettings,
+} from './modules/admin/platformConfigService.js';
+import { loadStoreSettings } from './modules/store/taxService.js';
 
 // Android App Links & iOS Universal Links verification manifests
 app.use('/.well-known', wellKnownRoutes);
@@ -104,6 +109,20 @@ app.use('/api/v1/store', storeRoutes);
 app.use('/api/v1/address', addressRoutes);
 app.use('/api/v1/payment', paymentRoutes);
 app.use('/api/v1/subscription', subscriptionRoutes);
+
+app.get('/api/v1/config/public', async (_req, res, next) => {
+  try {
+    const [platform, store] = await Promise.all([
+      loadPlatformSettings(),
+      loadStoreSettings(),
+    ]);
+    res.json({
+      data: buildPublicConfig(platform, store, process.env.STRIPE_PUBLISHABLE_KEY || ''),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
 
 app.get('/api/health', async (req, res) => {
   let dbStatus = 'disconnected';

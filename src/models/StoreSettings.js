@@ -20,6 +20,17 @@ const StoreSettingsSchema = new mongoose.Schema(
       default: 'stripe_tax',
     },
     taxRatePercent: { type: Number, default: 7.5, min: 0, max: 50 },
+    storePaused: { type: Boolean, default: false },
+    storePauseMessage: {
+      type: String,
+      default: 'Store checkout is temporarily paused for inventory updates.',
+      trim: true,
+      maxlength: 300,
+    },
+    orderReservationMinutes: { type: Number, default: 30, min: 5, max: 180 },
+    lowStockThreshold: { type: Number, default: 5, min: 0, max: 500 },
+    customerSelfCancelEnabled: { type: Boolean, default: true },
+    selfCancelWindowMinutes: { type: Number, default: 60, min: 0, max: 10080 },
   },
   { timestamps: true }
 );

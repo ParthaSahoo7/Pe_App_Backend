@@ -38,6 +38,10 @@ const UserAuthSchema = new mongoose.Schema(
       enum: ['user', 'admin', 'artist'],
       default: 'user'
     },
+    adminPermissions: {
+      type: [String],
+      default: ['super_admin'],
+    },
     countryCode: String,
     phoneNumber: String,
     isEmailVerified: {
