@@ -1,7 +1,7 @@
 import {streamOptions,selectStreamQuality} from '../../domain/streamQuality.js';
 import { downloadRenditions, chooseDownloadRendition } from '../../domain/downloadRenditions.js';
 import { createSign } from 'node:crypto';
-import { S3Client, GetObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, GetObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import Media from '../../models/Media.js';
 import { getEntitlements } from '../subscription/entitlementService.js';
@@ -35,7 +35,7 @@ export async function createMediaGrant(userId, mediaId, { download = false, qual
   if(!download&&!process.env.MEDIA_CDN_URL&&!['auto','data-saver'].includes(streamQuality))throw httpError(409,'Manual quality selection requires adaptive delivery.');
   const selected=selectStreamQuality(options,streamQuality);
   if(!download&&media.type==='movie'&&process.env.MEDIA_CDN_URL&&!selected)throw httpError(409,'A stream matching your plan and quality is not ready.','RENDITION_NOT_READY');
-  let url, headers = {}, mimeType;
+  let url, headers = {}, mimeType, actualBytes = 0;
   const rendition=(download||(!process.env.MEDIA_CDN_URL&&media.type==='movie'))?chooseDownloadRendition(downloadRenditions(media,entitlements.capabilities),!download&&streamQuality==='data-saver'?'small':quality):null;
   if((download||(!process.env.MEDIA_CDN_URL&&media.type==='movie'))&&!rendition)throw httpError(409,'This download quality is not available for your plan.','RENDITION_NOT_READY');
   if (download || !process.env.MEDIA_CDN_URL) {
@@ -60,6 +60,14 @@ export async function createMediaGrant(userId, mediaId, { download = false, qual
       } else {
         url = await getSignedUrl(s3, new GetObjectCommand({ Bucket: process.env.AWS_S3_BUCKET, Key: playableKey }), { expiresIn });
         mimeType = playableMime;
+        if (download) {
+          try {
+            const head = await s3.send(new HeadObjectCommand({ Bucket: process.env.AWS_S3_BUCKET, Key: playableKey }));
+            if (Number.isFinite(head?.ContentLength) && head.ContentLength > 0) {
+              actualBytes = head.ContentLength;
+            }
+          } catch {}
+        }
       }
     }
   } else {
@@ -82,5 +90,5 @@ export async function createMediaGrant(userId, mediaId, { download = false, qual
     : recordPlayStart({ userId, media }));
   return { mediaId: String(media._id), title: media.title, artist: artistName, artistName, artwork: media.thumbnailUrl, type: media.type, duration: media.duration || 0,
     url, headers, mimeType, streamQuality, streamOptions:options, selectedStreamQuality:selected?.quality, accessExpiresAt, offlineExpiresAt: download ? new Date(until).toISOString() : null,
-    bytes: rendition?.bytes || media.downloadBytes || 0, quality: rendition?.quality, qualityLabel: rendition?.label, lyrics: media.lyrics, serverTime: new Date().toISOString() };
+    bytes: actualBytes || rendition?.bytes || media.downloadBytes || 0, quality: rendition?.quality, qualityLabel: rendition?.label, lyrics: media.lyrics, serverTime: new Date().toISOString() };
 }
