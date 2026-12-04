@@ -469,14 +469,19 @@ const googleAuth = async (req, res) => {
     }
 
     const { idToken } = req.body;
+    const validAudiences = [
+      process.env.GOOGLE_CLIENT_ID_WEB,
+      process.env.GOOGLE_CLIENT_ID_IOS,
+      process.env.GOOGLE_CLIENT_ID_ANDROID,
+      process.env.GOOGLE_CLIENT_ID,
+    ].filter(Boolean);
+    if (validAudiences.length === 0) {
+      throw new Error('Google client IDs are not configured on server.');
+    }
     const ticket = await googleClient.verifyIdToken({
-  idToken,
-  audience: [
-    process.env.GOOGLE_CLIENT_ID_WEB,
-    process.env.GOOGLE_CLIENT_ID_IOS,
-    process.env.GOOGLE_CLIENT_ID_ANDROID,
-  ],
-});
+      idToken,
+      audience: validAudiences,
+    });
 
     const payload = ticket.getPayload();
 
