@@ -1,6 +1,10 @@
 import mongoose from 'mongoose';
+import { S3Client } from '@aws-sdk/client-s3';
 import Notification from '../../models/Notification.js';
 import { httpError } from '../../utils/security.js';
+import { resolveAccessibleImageUrl } from '../../utils/s3ImageUrl.js';
+
+const s3Client = process.env.AWS_REGION ? new S3Client({ region: process.env.AWS_REGION }) : null;
 
 export const getUserNotifications = async (req, res) => {
   const userId = req.user.userId;
@@ -17,9 +21,15 @@ export const getUserNotifications = async (req, res) => {
     Notification.countDocuments({ userId }),
   ]);
 
+  const resolvedNotifications = await Promise.all(
+    notifications.map(async (n) =>
+      n.imageUrl ? { ...n, imageUrl: await resolveAccessibleImageUrl(n.imageUrl, s3Client) } : n
+    )
+  );
+
   res.json({
     data: {
-      notifications,
+      notifications: resolvedNotifications,
       unreadCount,
       total,
       page,

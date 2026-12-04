@@ -31,7 +31,7 @@ import ProductReview from '../../models/ProductReview.js';
 import Session from '../../models/Session.js';
 import transporter from '../../utils/emailTransporter.js';
 import { recalculateProductRating } from '../store/storeServices.js';
-import { escapeRegex } from './analyticsHelpers.js';
+import { escapeRegex, sanitizeCsvCell } from './analyticsHelpers.js';
 import {
   ALLOWED_ADMIN_PERMISSIONS,
   formatOrdersCsv,
@@ -60,6 +60,9 @@ import {
   testCourierConnection,
 } from '../store/courierService.js';
 import Subscription from '../../models/Subscription.js';
+import UserSubscription from '../../models/UserSubscription.js';
+import SubscriptionTransaction from '../../models/SubscriptionTransaction.js';
+import { classifyPlanTransition } from '../../domain/subscriptionHelpers.js';
 import Audit from '../../models/AuditEvent.js';
 import HeroBanner from '../../models/HeroBanner.js';
 import RadioStation from '../../models/RadioStation.js';
@@ -69,10 +72,10 @@ import {httpError} from '../../utils/security.js';
 import { invalidateCache } from '../../utils/cache.js';
 import { reconcileIngest, submitMediaJob } from '../media/ingestService.js';
 import { releaseInventory } from '../store/storeServices.js';
-import { S3Client, GetObjectCommand, PutObjectCommand, DeleteObjectsCommand } from '@aws-sdk/client-s3';
+import { S3Client, GetObjectCommand, DeleteObjectsCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
-import { v4 as uuidv4 } from 'uuid';
 import analyticsRoutes from './analyticsRoutes.js';
+import { createPublicImagePresignedUpload, resolveAccessibleImageUrl } from '../../utils/s3ImageUrl.js';
 
 const s3Client = new S3Client({ region: process.env.AWS_REGION });
 const router = express.Router();
@@ -219,34 +222,16 @@ router.delete('/artists/:id', action(async (req, res) => {
 router.post('/artists/avatar-presigned', action(async (req, res) => {
   const { filename, contentType } = req.body;
   if (!filename || typeof filename !== 'string') throw httpError(400, 'Filename is required.');
-  const allowed = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
-  const resolvedType = allowed.includes(contentType) ? contentType : 'image/jpeg';
-  const cleanName = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
-  const key = `avatars/admin/${uuidv4()}/${cleanName}`;
-  const command = new PutObjectCommand({
-    Bucket: process.env.AWS_S3_BUCKET,
-    Key: key,
-    ContentType: resolvedType,
-  });
-  const presignedUrl = await getSignedUrl(s3Client, command, { expiresIn: 3600 });
-  const publicUrl = `${process.env.AWS_S3_BUCKET_URL}/${key}`;
-  res.json({ data: { presignedUrl, key, publicUrl } });
+  const data = await createPublicImagePresignedUpload(s3Client, { folder: 'avatars', filename, contentType });
+  res.json({ data });
 }));
 router.post('/products/image-presigned', action(async (req, res) => {
   const { filename, contentType } = req.body;
   if (!filename || !contentType) {
     throw httpError(400, 'filename and contentType are required.');
   }
-  const cleanName = filename.replace(/[^a-zA-Z0-9.-]/g, '_');
-  const key = `merchandise/admin/${uuidv4()}/${cleanName}`;
-  const command = new PutObjectCommand({
-    Bucket: process.env.AWS_S3_BUCKET,
-    Key: key,
-    ContentType: contentType,
-  });
-  const presignedUrl = await getSignedUrl(s3Client, command, { expiresIn: 3600 });
-  const publicUrl = `${process.env.AWS_S3_BUCKET_URL}/${key}`;
-  res.json({ data: { presignedUrl, key, publicUrl } });
+  const data = await createPublicImagePresignedUpload(s3Client, { folder: 'merchandise', filename, contentType });
+  res.json({ data });
 }));
 
 router.post('/products', action(async (req, res) => {
@@ -445,6 +430,427 @@ router.post('/plans/seed-defaults', action(async (req, res) => {
   }
   await audited(req, 'plan.seed_defaults', 'membership_catalog', ['plans'], async () => ({ title: 'Music Collision Radio 4-Tier Plans' }));
   res.json({ data: synced, message: 'Synced Free, Gold, Platinum, and Diamond plans.' });
+}));
+
+router.get('/subscriptions', action(async (req, res) => {
+  const {
+    status = 'all',
+    tier = 'all',
+    provider = 'all',
+    search = '',
+    page = '1',
+    limit = '25',
+  } = req.query;
+
+  const safePage = Math.max(1, parseInt(page, 10) || 1);
+  const safeLimit = Math.min(100, Math.max(1, parseInt(limit, 10) || 25));
+  const query = {};
+
+  if (status === 'cancelling') {
+    query.status = { $in: ['active', 'grace'] };
+    query.autoRenew = false;
+  } else if (status === 'active') {
+    query.status = 'active';
+  } else if (['grace', 'cancelled', 'expired', 'revoked', 'pending'].includes(status)) {
+    query.status = status;
+  }
+
+  if (['apple', 'google', 'admin', 'stripe', 'free'].includes(provider)) {
+    query.provider = provider;
+  }
+
+  if (tier && tier !== 'all') {
+    const planDoc = await Subscription.findOne({ name: tier }).select('_id').lean();
+    if (!planDoc) {
+      return res.json({
+        data: {
+          subscribers: [],
+          total: 0,
+          page: safePage,
+          totalPages: 1,
+          stats: { activeCount: 0, cancellingCount: 0, graceCount: 0, collectedRevenue: 0, tierCounts: {} },
+        },
+      });
+    }
+    query.subscriptionId = planDoc._id;
+  }
+
+  const trimmedSearch = String(search || '').trim();
+  if (trimmedSearch) {
+    const rx = new RegExp(escapeRegex(trimmedSearch), 'i');
+    const matchingUsers = await User.find({
+      $or: [{ email: rx }, { username: rx }, { firstName: rx }, { lastName: rx }],
+    })
+      .select('_id')
+      .limit(200)
+      .lean();
+    const userIds = matchingUsers.map((u) => u._id);
+    query.$or = [
+      ...(userIds.length ? [{ userId: { $in: userIds } }] : []),
+      { providerTransactionId: rx },
+      { productId: rx },
+    ];
+  }
+
+  const [subscribers, total, activeSubs, revenueAgg] = await Promise.all([
+    UserSubscription.find(query)
+      .populate('userId', 'username email firstName lastName role')
+      .populate('subscriptionId', 'name planLevel price annualPrice currency')
+      .populate('grantedBy', 'username email')
+      .sort({ updatedAt: -1, createdAt: -1 })
+      .skip((safePage - 1) * safeLimit)
+      .limit(safeLimit)
+      .lean(),
+    UserSubscription.countDocuments(query),
+    UserSubscription.find({ status: { $in: ['active', 'grace'] } })
+      .populate('subscriptionId', 'name')
+      .lean(),
+    SubscriptionTransaction.aggregate([
+      { $match: { status: 'completed', amount: { $gt: 0 } } },
+      { $group: { _id: null, total: { $sum: '$amount' } } },
+    ]),
+  ]);
+
+  const tierCounts = {};
+  let activeCount = 0;
+  let cancellingCount = 0;
+  let graceCount = 0;
+  for (const s of activeSubs) {
+    const tName = s.subscriptionId?.name || 'Unknown';
+    tierCounts[tName] = (tierCounts[tName] || 0) + 1;
+    if (s.status === 'grace') graceCount++;
+    else activeCount++;
+    if (!s.autoRenew && ['active', 'grace'].includes(s.status)) cancellingCount++;
+  }
+
+  res.json({
+    data: {
+      subscribers,
+      total,
+      page: safePage,
+      totalPages: Math.max(1, Math.ceil(total / safeLimit)),
+      stats: {
+        activeCount,
+        cancellingCount,
+        graceCount,
+        collectedRevenue: Number((revenueAgg[0]?.total || 0).toFixed(2)),
+        tierCounts,
+      },
+    },
+  });
+}));
+
+router.get('/subscriptions/:userId', action(async (req, res) => {
+  const userId = id(req.params.userId);
+  const [user, subscriptions, transactions] = await Promise.all([
+    User.findById(userId).select('username email firstName lastName role createdAt').lean(),
+    UserSubscription.find({ userId })
+      .populate('subscriptionId', 'name planLevel price annualPrice currency')
+      .populate('grantedBy', 'username email')
+      .sort({ updatedAt: -1 })
+      .lean(),
+    SubscriptionTransaction.find({ userId })
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .lean(),
+  ]);
+  if (!user) throw httpError(404, 'User not found.');
+  res.json({ data: { user, subscriptions, transactions } });
+}));
+
+router.post('/subscriptions/grant', action(async (req, res) => {
+  const { userId, email, subscriptionId, billingCycle = 'monthly', durationDays, note = '' } = req.body;
+  const targetUser = userId
+    ? await User.findById(id(userId))
+    : email
+    ? await User.findOne({ email: String(email).trim().toLowerCase(), isDeleted: { $ne: true } })
+    : null;
+  if (!targetUser) throw httpError(404, 'Target user not found.');
+
+  const plan = await Subscription.findById(id(subscriptionId)).lean();
+  if (!plan) throw httpError(404, 'Subscription plan not found.');
+
+  const cycle = billingCycle === 'annual' ? 'annual' : 'monthly';
+  const days = Math.min(3650, Math.max(1, parseInt(durationDays, 10) || (cycle === 'annual' ? 365 : 30)));
+  const startDate = new Date();
+  const endDate = new Date(startDate.getTime() + days * 86400000);
+  const cleanNote = String(note || '').trim().slice(0, 300);
+
+  const previousSub = await UserSubscription.findOne({
+    userId: targetUser._id,
+    status: { $in: ['active', 'grace'] },
+  })
+    .populate('subscriptionId')
+    .sort({ updatedAt: -1 })
+    .lean();
+
+  const subId = new mongoose.Types.ObjectId();
+  const created = await audited(
+    req,
+    'subscription.grant',
+    subId,
+    ['userId', 'subscriptionId', 'billingCycle', 'endDate'],
+    async (session) => {
+      await UserSubscription.updateMany(
+        { userId: targetUser._id, provider: 'admin', status: { $in: ['active', 'grace'] } },
+        { $set: { status: 'expired', autoRenew: false } },
+        { session }
+      );
+      const doc = (
+        await UserSubscription.create(
+          [
+            {
+              _id: subId,
+              userId: targetUser._id,
+              subscriptionId: plan._id,
+              previousSubscriptionId: previousSub?.subscriptionId?._id || previousSub?.subscriptionId || null,
+              provider: 'admin',
+              providerTransactionId: `admin_${targetUser._id}_${Date.now()}`,
+              billingCycle: cycle,
+              startDate,
+              endDate,
+              status: 'active',
+              paymentStatus: 'completed',
+              autoRenew: false,
+              grantedBy: req.user.userId,
+              note: cleanNote,
+            },
+          ],
+          { session }
+        )
+      )[0];
+      return doc;
+    },
+    { userEmail: targetUser.email, planName: plan.name, durationDays: days }
+  );
+
+  const transition = previousSub
+    ? classifyPlanTransition({
+        previousSub,
+        nextPlan: plan,
+        nextBillingCycle: cycle,
+        nextStatus: 'active',
+        nextAutoRenew: false,
+        nextEndDate: endDate,
+      })
+    : 'admin_granted';
+
+  await SubscriptionTransaction.create({
+    userId: targetUser._id,
+    userSubscriptionId: created._id,
+    subscriptionId: plan._id,
+    previousSubscriptionId: previousSub?.subscriptionId?._id || previousSub?.subscriptionId || null,
+    planName: plan.name,
+    previousPlanName: previousSub?.subscriptionId?.name || '',
+    billingCycle: cycle,
+    eventType: transition === 'upgraded' || transition === 'downgraded' ? transition : 'admin_granted',
+    provider: 'admin',
+    providerTransactionId: created.providerTransactionId,
+    amount: 0,
+    currency: plan.currency || 'USD',
+    status: 'completed',
+    periodStart: startDate,
+    periodEnd: endDate,
+    actorId: req.user.userId,
+    note: cleanNote || `Granted ${plan.name} for ${days} days by administrator`,
+  }).catch(() => {});
+
+  await Notification.create({
+    userId: targetUser._id,
+    title: `${plan.name} Membership Activated`,
+    message: `You have been granted ${plan.name} Membership access until ${endDate.toLocaleDateString()}.`,
+    type: 'subscription',
+    link: '/(tabs)/profile/subscriptionManagement',
+    metadata: { planName: plan.name, billingCycle: cycle },
+  }).catch(() => {});
+
+  res.status(201).json({ data: created, message: `Granted ${plan.name} membership to ${targetUser.email}.` });
+}));
+
+router.patch('/subscriptions/:id/status', action(async (req, res) => {
+  const subId = id(req.params.id);
+  const { action: subAction, extendDays = 30, immediate = false, note = '' } = req.body;
+  if (!['extend', 'cancel', 'revoke'].includes(subAction)) {
+    throw httpError(400, 'Supported actions: extend, cancel, revoke.');
+  }
+
+  const existing = await UserSubscription.findById(subId).populate('subscriptionId');
+  if (!existing) throw httpError(404, 'Subscription record not found.');
+
+  const cleanNote = String(note || '').trim().slice(0, 300);
+  const days = Math.min(3650, Math.max(1, parseInt(extendDays, 10) || 30));
+  const now = new Date();
+  const patch = {};
+  let eventType = 'cancelled';
+  let txStatus = 'completed';
+
+  if (subAction === 'extend') {
+    const baseMs = existing.endDate && new Date(existing.endDate).getTime() > now.getTime()
+      ? new Date(existing.endDate).getTime()
+      : now.getTime();
+    patch.endDate = new Date(baseMs + days * 86400000);
+    patch.status = 'active';
+    patch.paymentStatus = 'completed';
+    eventType = 'extended';
+  } else if (subAction === 'cancel') {
+    patch.autoRenew = false;
+    patch.cancelledAt = existing.cancelledAt || now;
+    if (cleanNote) patch.cancelReason = cleanNote;
+    if (immediate || !existing.endDate || new Date(existing.endDate) <= now) {
+      patch.status = 'cancelled';
+      patch.endDate = now;
+    }
+    eventType = 'cancelled';
+    txStatus = 'cancelled';
+  } else if (subAction === 'revoke') {
+    patch.autoRenew = false;
+    patch.status = 'revoked';
+    patch.endDate = now;
+    patch.cancelledAt = existing.cancelledAt || now;
+    if (cleanNote) patch.cancelReason = cleanNote;
+    eventType = 'revoked';
+    txStatus = 'cancelled';
+  }
+
+  const updated = await audited(
+    req,
+    `subscription.${subAction}`,
+    subId,
+    Object.keys(patch),
+    async (session) => {
+      return UserSubscription.findByIdAndUpdate(subId, { $set: patch }, { new: true, session })
+        .populate('userId', 'username email firstName lastName')
+        .populate('subscriptionId', 'name planLevel price annualPrice currency');
+    },
+    { note: cleanNote }
+  );
+
+  await SubscriptionTransaction.create({
+    userId: existing.userId,
+    userSubscriptionId: existing._id,
+    subscriptionId: existing.subscriptionId?._id || existing.subscriptionId,
+    planName: existing.subscriptionId?.name || 'Membership',
+    billingCycle: existing.billingCycle || 'monthly',
+    eventType,
+    provider: existing.provider || 'admin',
+    providerTransactionId: existing.providerTransactionId || '',
+    productId: existing.productId || '',
+    amount: 0,
+    currency: existing.subscriptionId?.currency || 'USD',
+    status: txStatus,
+    periodStart: existing.startDate,
+    periodEnd: patch.endDate || existing.endDate,
+    actorId: req.user.userId,
+    note: cleanNote || `Admin action: ${subAction}`,
+  }).catch(() => {});
+
+  if (subAction === 'revoke' || subAction === 'extend') {
+    await Notification.create({
+      userId: existing.userId,
+      title: subAction === 'extend' ? 'Membership Extended' : 'Membership Updated',
+      message:
+        subAction === 'extend'
+          ? `Your ${existing.subscriptionId?.name || ''} membership was extended until ${new Date(patch.endDate).toLocaleDateString()}.`
+          : `Your ${existing.subscriptionId?.name || ''} membership access has been revoked by an administrator.`,
+      type: 'subscription',
+      link: '/(tabs)/profile/subscriptionManagement',
+    }).catch(() => {});
+  }
+
+  res.json({ data: updated, message: `Subscription ${subAction} completed.` });
+}));
+
+router.get('/subscription-transactions', action(async (req, res) => {
+  const {
+    eventType = 'all',
+    provider = 'all',
+    status = 'all',
+    search = '',
+    page = '1',
+    limit = '30',
+    format = 'json',
+  } = req.query;
+
+  const safePage = Math.max(1, parseInt(page, 10) || 1);
+  const safeLimit = Math.min(200, Math.max(1, parseInt(limit, 10) || 30));
+  const query = {};
+
+  if (eventType && eventType !== 'all') query.eventType = eventType;
+  if (provider && provider !== 'all') query.provider = provider;
+  if (status && status !== 'all') query.status = status;
+
+  const trimmedSearch = String(search || '').trim();
+  if (trimmedSearch) {
+    const rx = new RegExp(escapeRegex(trimmedSearch), 'i');
+    const matchingUsers = await User.find({
+      $or: [{ email: rx }, { username: rx }, { firstName: rx }, { lastName: rx }],
+    })
+      .select('_id')
+      .limit(200)
+      .lean();
+    const userIds = matchingUsers.map((u) => u._id);
+    query.$or = [
+      ...(userIds.length ? [{ userId: { $in: userIds } }] : []),
+      { planName: rx },
+      { providerTransactionId: rx },
+      { productId: rx },
+    ];
+  }
+
+  if (format === 'csv') {
+    const rows = await SubscriptionTransaction.find(query)
+      .populate('userId', 'username email')
+      .sort({ createdAt: -1 })
+      .limit(2000)
+      .lean();
+    const header = ['Date', 'User', 'Email', 'Plan', 'Cycle', 'Event', 'Provider', 'Amount', 'Currency', 'Status', 'Transaction ID', 'Note'].map(sanitizeCsvCell).join(',');
+    const lines = rows.map((r) =>
+      [
+        r.createdAt ? new Date(r.createdAt).toISOString() : '',
+        r.userId?.username || '',
+        r.userId?.email || '',
+        r.planName || '',
+        r.billingCycle || '',
+        r.eventType || '',
+        r.provider || '',
+        Number(r.amount || 0).toFixed(2),
+        r.currency || 'USD',
+        r.status || '',
+        r.providerTransactionId || '',
+        r.note || '',
+      ]
+        .map(sanitizeCsvCell)
+        .join(',')
+    );
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="subscription-transactions.csv"');
+    return res.send([header, ...lines].join('\n'));
+  }
+
+  const [transactions, total, amountAgg] = await Promise.all([
+    SubscriptionTransaction.find(query)
+      .populate('userId', 'username email firstName lastName')
+      .populate('actorId', 'username email')
+      .sort({ createdAt: -1 })
+      .skip((safePage - 1) * safeLimit)
+      .limit(safeLimit)
+      .lean(),
+    SubscriptionTransaction.countDocuments(query),
+    SubscriptionTransaction.aggregate([
+      { $match: { ...query, status: 'completed', amount: { $gt: 0 } } },
+      { $group: { _id: null, totalAmount: { $sum: '$amount' } } },
+    ]),
+  ]);
+
+  res.json({
+    data: {
+      transactions,
+      total,
+      page: safePage,
+      totalPages: Math.max(1, Math.ceil(total / safeLimit)),
+      totalAmount: Number((amountAgg[0]?.totalAmount || 0).toFixed(2)),
+    },
+  });
 }));
 router.post('/media/reconcile', action(async (req, res) => {
   await reconcileIngest();
@@ -1452,8 +1858,85 @@ router.post('/orders/:id/refund', action(async (req, res) => {
 
   res.json({ data: order, refund: refundData });
 }));
-router.post('/orders/:id/notify',action(async(req,res)=>{const order=await Order.findById(id(req.params.id));if(!order||!['processing','shipped','out_for_delivery','delivered'].includes(order.status))throw httpError(409,'Order is not ready for a shipping update push.');res.json({data:await queuePush({eventKey:`order:${order.id}:${order.status}`,category:'orders',subtitle:`Order ${order.status.replace(/_/g,' ').toUpperCase()}`,title:'Order update',body:`Order #${String(order.id).slice(-6).toUpperCase()} status updated to ${order.status.replace(/_/g,' ')}.`,ctaLabel:'View Order',data:{type:'orders'},userId:order.user})});}));
-router.post('/media/:id/announce',action(async(req,res)=>{if(process.env.PUSH_ENABLED!=='true')throw httpError(503,'Notifications are awaiting developer setup.');const media=await Media.findOne({_id:id(req.params.id),...publicMedia()});if(!media)throw httpError(409,'Publish an available title first.');res.json({data:await queuePush({artistIds:(await ReleaseArtist.find({media:media._id,isActive:true}).select('_id').lean()).map(x=>x._id),eventKey:`release:${media.id}`,category:'releases',subtitle:'New Drop',title:media.title||'New release',body:`${media.title||'A new title'} is now streaming on Music Collision Radio.`,imageUrl:media.thumbnailUrl||'',ctaLabel:'Listen Now',data:{type:'media',id:media.id}})});}));
+router.post('/orders/:id/notify', action(async (req, res) => {
+  const order = await Order.findById(id(req.params.id));
+  if (!order || !['processing', 'shipped', 'out_for_delivery', 'delivered'].includes(order.status)) {
+    throw httpError(409, 'Order is not ready for a shipping update push.');
+  }
+  const eventKey = `order:${order.id}:${order.status}`;
+  const subtitle = `Order ${order.status.replace(/_/g, ' ').toUpperCase()}`;
+  const title = 'Order update';
+  const body = `Order #${String(order.id).slice(-6).toUpperCase()} status updated to ${order.status.replace(/_/g, ' ')}.`;
+  const ctaLabel = 'View Order';
+
+  const result = await queuePush({
+    eventKey,
+    category: 'orders',
+    subtitle,
+    title,
+    body,
+    ctaLabel,
+    data: { type: 'orders' },
+    userId: order.user,
+  });
+
+  if (order.user) {
+    await Notification.create({
+      userId: order.user,
+      title,
+      message: body,
+      type: 'order',
+      link: '/(tabs)/profile/orderHistory',
+      metadata: { subtitle, ctaLabel, eventKey, category: 'orders' },
+    }).catch(() => {});
+  }
+
+  res.json({ data: result });
+}));
+
+router.post('/media/:id/announce', action(async (req, res) => {
+  if (process.env.PUSH_ENABLED !== 'true') throw httpError(503, 'Notifications are awaiting developer setup.');
+  const media = await Media.findOne({ _id: id(req.params.id), ...publicMedia() });
+  if (!media) throw httpError(409, 'Publish an available title first.');
+
+  const artistIds = (await ReleaseArtist.find({ media: media._id, isActive: true }).select('_id').lean()).map((x) => x._id);
+  const eventKey = `release:${media.id}`;
+  const subtitle = 'New Drop';
+  const title = media.title || 'New release';
+  const body = `${media.title || 'A new title'} is now streaming on Music Collision Radio.`;
+  const imageUrl = media.thumbnailUrl || '';
+  const ctaLabel = 'Listen Now';
+  const data = { type: 'media', id: media.id };
+
+  const result = await queuePush({
+    artistIds,
+    eventKey,
+    category: 'releases',
+    subtitle,
+    title,
+    body,
+    imageUrl,
+    ctaLabel,
+    data,
+  });
+
+  const targetUserIds = artistIds.length
+    ? await UserFollowArtist.distinct('userId', { artistId: { $in: artistIds }, isActive: true })
+    : null;
+  await distributeInAppBroadcast({
+    title,
+    subtitle,
+    body,
+    imageUrl,
+    ctaLabel,
+    category: 'releases',
+    data,
+    eventKey,
+    targetUserIds,
+  });
+
+  res.json({ data: result });
+}));
 router.get('/users',action(async(req,res)=>{
  const users=await User.find({isDeleted:{$ne:true}}).select('username email role adminPermissions isEmailVerified isBan isDeactivated createdAt updatedAt').sort({createdAt:-1}).limit(150).lean();
  res.json({data:users});
@@ -1627,7 +2110,15 @@ router.get('/broadcasts', action(async (req, res) => {
     ]),
   ]);
 
-  res.json({ data: summarizeCampaignRows(campaigns, deliveryAggs) });
+  const rows = summarizeCampaignRows(campaigns, deliveryAggs);
+  const resolvedRows = await Promise.all(
+    rows.map(async (row) =>
+      row.imageUrl
+        ? { ...row, imageUrl: await resolveAccessibleImageUrl(row.imageUrl, s3Client) }
+        : row
+    )
+  );
+  res.json({ data: resolvedRows });
 }));
 
 router.get('/broadcasts/:eventKey/details', action(async (req, res) => {
@@ -1759,6 +2250,12 @@ router.get('/broadcasts/:eventKey/details', action(async (req, res) => {
       ...summaryRow,
       ctaLabel: summaryRow.ctaLabel || deliveries[0].ctaLabel || '',
       data: Object.keys(summaryRow.data || {}).length ? summaryRow.data : deliveries[0].data || {},
+    };
+  }
+  if (summaryRow?.imageUrl) {
+    summaryRow = {
+      ...summaryRow,
+      imageUrl: await resolveAccessibleImageUrl(summaryRow.imageUrl, s3Client),
     };
   }
 
@@ -2008,26 +2505,28 @@ router.delete('/broadcasts/:id', action(async (req, res) => {
   res.json({ data: { cancelled: true, deliveryId: rawId } });
 }));
 
+router.post('/broadcasts/image-presigned', action(async (req, res) => {
+  const { filename, contentType } = req.body;
+  if (!filename || typeof filename !== 'string') throw httpError(400, 'Filename is required.');
+  const data = await createPublicImagePresignedUpload(s3Client, { folder: 'broadcasts', filename, contentType });
+  res.json({ data });
+}));
+
 router.post('/hero-banners/image-presigned', action(async (req, res) => {
   const { filename, contentType } = req.body;
   if (!filename || typeof filename !== 'string') throw httpError(400, 'Filename is required.');
-  const allowed = ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif'];
-  const resolvedType = allowed.includes(contentType) ? contentType : 'image/jpeg';
-  const cleanName = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
-  const key = `banners/admin/${uuidv4()}/${cleanName}`;
-  const command = new PutObjectCommand({
-    Bucket: process.env.AWS_S3_BUCKET,
-    Key: key,
-    ContentType: resolvedType,
-  });
-  const presignedUrl = await getSignedUrl(s3Client, command, { expiresIn: 3600 });
-  const publicUrl = `${process.env.AWS_S3_BUCKET_URL}/${key}`;
-  res.json({ data: { presignedUrl, key, publicUrl } });
+  const data = await createPublicImagePresignedUpload(s3Client, { folder: 'banners', filename, contentType });
+  res.json({ data });
 }));
 
 router.get('/hero-banners', action(async (req, res) => {
   const banners = await HeroBanner.find().populate('mediaId', 'title type thumbnailUrl duration isPublished').sort({ order: 1, createdAt: -1 }).lean();
-  res.json({ data: banners });
+  const resolvedBanners = await Promise.all(
+    banners.map(async (b) =>
+      b.imageUrl ? { ...b, imageUrl: await resolveAccessibleImageUrl(b.imageUrl, s3Client) } : b
+    )
+  );
+  res.json({ data: resolvedBanners });
 }));
 
 router.post('/hero-banners', action(async (req, res) => {
@@ -2070,18 +2569,8 @@ router.delete('/hero-banners/:id', action(async (req, res) => {
 router.post('/radio-stations/image-presigned', action(async (req, res) => {
   const { filename, contentType } = req.body;
   if (!filename || typeof filename !== 'string') throw httpError(400, 'Filename is required.');
-  const allowed = ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif'];
-  const resolvedType = allowed.includes(contentType) ? contentType : 'image/jpeg';
-  const cleanName = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
-  const key = `radio/covers/${uuidv4()}_${cleanName}`;
-  const command = new PutObjectCommand({
-    Bucket: process.env.AWS_S3_BUCKET,
-    Key: key,
-    ContentType: resolvedType,
-  });
-  const presignedUrl = await getSignedUrl(s3Client, command, { expiresIn: 3600 });
-  const publicUrl = `${process.env.AWS_S3_BUCKET_URL}/${key}`;
-  res.json({ data: { presignedUrl, key, publicUrl } });
+  const data = await createPublicImagePresignedUpload(s3Client, { folder: 'radio', filename, contentType });
+  res.json({ data });
 }));
 
 router.get('/radio-stations', action(async (req, res) => {

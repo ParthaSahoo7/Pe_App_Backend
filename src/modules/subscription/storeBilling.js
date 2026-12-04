@@ -7,7 +7,14 @@ import User from '../../models/UserAuth.js';
 import Plan from '../../models/Subscription.js';
 import Purchase from '../../models/StorePurchase.js';
 import UserSubscription from '../../models/UserSubscription.js';
+import SubscriptionTransaction from '../../models/SubscriptionTransaction.js';
+import Notification from '../../models/Notification.js';
 import { getEntitlements } from './entitlementService.js';
+import {
+  classifyPlanTransition,
+  resolveBillingCycleFromPlan,
+  resolvePlanAmount,
+} from '../../domain/subscriptionHelpers.js';
 import { httpError } from '../../utils/security.js';
 
 function apple() {
@@ -79,16 +86,97 @@ export async function verifyPurchase(userId, { provider, transactionId, purchase
  const annualSkuField = provider === 'apple' ? 'appleAnnualProductId' : 'googleAnnualProductId';
  const plan = await Plan.findOne({ $or: [{ [skuField]: verified.productId }, { [annualSkuField]: verified.productId }], isActive: true });
  if (!plan) throw httpError(400, 'This product is not configured.');
+ const billingCycle = resolveBillingCycleFromPlan(plan, verified.productId);
+ const amount = resolvePlanAmount(plan, billingCycle);
+ const previousSub = await UserSubscription.findOne({ userId, provider, providerTransactionId: verified.originalId })
+  .populate('subscriptionId')
+  .lean();
+ const eventType = classifyPlanTransition({
+  previousSub,
+  nextPlan: plan,
+  nextBillingCycle: billingCycle,
+  nextStatus: verified.status,
+  nextAutoRenew: verified.autoRenew,
+  nextEndDate: verified.endDate,
+ });
+
+ let savedSub;
  const session = await mongoose.startSession();
  try { await session.withTransaction(async () => {
   const owner = await Purchase.findOne({ provider, originalId: verified.originalId }).session(session);
   if (owner && String(owner.userId) !== String(userId)) throw httpError(403, 'Purchase already claimed.');
   await Purchase.updateOne({ provider, originalId: verified.originalId }, { $set: { userId, productId: verified.productId, checkedAt: new Date(), ...(purchaseToken ? { purchaseToken } : {}) } }, { upsert: true, session });
-  await UserSubscription.findOneAndUpdate({ userId, provider, providerTransactionId: verified.originalId }, { $set: {
-   subscriptionId: plan._id, startDate: verified.startDate, endDate: verified.endDate, status: verified.status,
-   paymentStatus: ['active','grace'].includes(verified.status) ? 'completed' : 'failed', autoRenew: verified.autoRenew,
-  } }, { upsert: true, runValidators: true, session });
+  savedSub = await UserSubscription.findOneAndUpdate({ userId, provider, providerTransactionId: verified.originalId }, { $set: {
+   subscriptionId: plan._id,
+   ...(previousSub?.subscriptionId && String(previousSub.subscriptionId._id || previousSub.subscriptionId) !== String(plan._id)
+     ? { previousSubscriptionId: previousSub.subscriptionId._id || previousSub.subscriptionId }
+     : {}),
+   productId: verified.productId,
+   billingCycle,
+   startDate: verified.startDate,
+   endDate: verified.endDate,
+   status: verified.status,
+   paymentStatus: ['active','grace'].includes(verified.status) ? 'completed' : 'failed',
+   autoRenew: verified.autoRenew,
+   cancelledAt: !verified.autoRenew ? (previousSub?.cancelledAt || new Date()) : null,
+  } }, { upsert: true, new: true, runValidators: true, session });
  }); } finally { await session.endSession(); }
+ if (eventType && savedSub) {
+  const periodStamp = verified.endDate ? new Date(verified.endDate).toISOString().slice(0, 10) : 'none';
+  const dedupeKey = `${provider}:${verified.originalId}:${eventType}:${plan._id}:${periodStamp}`;
+  const isChargeEvent = ['purchased', 'renewed', 'upgraded'].includes(eventType);
+  await SubscriptionTransaction.updateOne(
+   { dedupeKey },
+   {
+    $setOnInsert: {
+     userId,
+     userSubscriptionId: savedSub._id,
+     subscriptionId: plan._id,
+     previousSubscriptionId: previousSub?.subscriptionId?._id || previousSub?.subscriptionId || null,
+     planName: plan.name,
+     previousPlanName: previousSub?.subscriptionId?.name || '',
+     billingCycle,
+     eventType,
+     provider,
+     providerTransactionId: verified.originalId,
+     productId: verified.productId,
+     amount: isChargeEvent ? amount : 0,
+     currency: plan.currency || 'USD',
+     status: ['active', 'grace'].includes(verified.status) ? 'completed' : 'failed',
+     periodStart: verified.startDate,
+     periodEnd: verified.endDate,
+    },
+   },
+   { upsert: true }
+  ).catch(() => {});
+
+  if (['purchased', 'upgraded', 'downgraded', 'cancelled', 'grace', 'revoked'].includes(eventType)) {
+   const titles = {
+    purchased: `${plan.name} Membership Active`,
+    upgraded: `Upgraded to ${plan.name}`,
+    downgraded: `Plan Changed to ${plan.name}`,
+    cancelled: 'Subscription Auto-Renew Off',
+    grace: 'Subscription Payment Issue',
+    revoked: 'Subscription Revoked',
+   };
+   const messages = {
+    purchased: `Welcome to ${plan.name} (${billingCycle}). Enjoy your membership benefits.`,
+    upgraded: `Your membership has been upgraded to ${plan.name}.`,
+    downgraded: `Your membership plan has been switched to ${plan.name}.`,
+    cancelled: `Your ${plan.name} membership will remain active until ${new Date(verified.endDate).toLocaleDateString()}.`,
+    grace: `We could not process your ${plan.name} renewal. Update your payment method to keep access.`,
+    revoked: `Your ${plan.name} membership was revoked or refunded by the store.`,
+   };
+   await Notification.create({
+    userId,
+    title: titles[eventType] || 'Membership Update',
+    message: messages[eventType] || `Your ${plan.name} membership was updated.`,
+    type: 'subscription',
+    link: '/(tabs)/profile/subscriptionManagement',
+    metadata: { eventType, planName: plan.name, billingCycle },
+   }).catch(() => {});
+  }
+ }
  if (provider === 'google' && verified.acknowledge && ['active','grace'].includes(verified.status)) {
   await googleRequest(`purchases/subscriptions/${encodeURIComponent(verified.productId)}/tokens/${encodeURIComponent(purchaseToken)}:acknowledge`, { method: 'POST', data: {} });
  }
