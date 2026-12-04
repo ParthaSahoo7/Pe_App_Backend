@@ -7,5 +7,18 @@ export function httpError(status, message, code = 'REQUEST_FAILED') {
   return Object.assign(new Error(message), { status, code });
 }
 export function publicUser(user) {
-  return { id: String(user._id), email: user.email, username: user.username, role: user.role, isEmailVerified: user.isEmailVerified };
+  const firstName = user.firstName || '';
+  const lastName = user.lastName || '';
+  const name = [firstName, lastName].filter(Boolean).join(' ') || user.username || '';
+  return {
+    id: String(user._id),
+    email: user.email,
+    username: user.username,
+    firstName,
+    lastName,
+    name,
+    phoneNumber: user.phoneNumber || '',
+    role: user.role,
+    isEmailVerified: user.isEmailVerified,
+  };
 }

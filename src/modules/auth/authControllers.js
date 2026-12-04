@@ -496,6 +496,10 @@ const googleAuth = async (req, res) => {
       id: user.id,
       username: user.username,
       email: user.email,
+      firstName: user.firstName || '',
+      lastName: user.lastName || '',
+      name: [user.firstName, user.lastName].filter(Boolean).join(' ') || user.username,
+      phoneNumber: user.phoneNumber || '',
       role: user.role,
     };
 
@@ -570,6 +574,10 @@ const appleAuth = async (req, res) => {
       id: user.id,
       username: user.username,
       email: user.email,
+      firstName: user.firstName || '',
+      lastName: user.lastName || '',
+      name: [user.firstName, user.lastName].filter(Boolean).join(' ') || user.username,
+      phoneNumber: user.phoneNumber || '',
       role: user.role,
     };
 
