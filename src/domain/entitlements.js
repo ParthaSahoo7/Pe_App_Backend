@@ -66,8 +66,9 @@ export function mediaAccess(media, entitlement, { download = false, now = Date.n
   if (media.availableUntil && new Date(media.availableUntil).getTime() <= now) return 'CONTENT_UNAVAILABLE';
   const movie = media.type === 'movie';
   if (media.isPremium && !entitlement.capabilities[movie ? 'movieStream' : 'musicStream']) return 'SUBSCRIPTION_REQUIRED';
-  if (download && (!media.downloadEnabled || !entitlement.capabilities[movie ? 'videoDownload' : 'audioDownload'])) {
-    return 'DOWNLOAD_NOT_ALLOWED';
+  if (download) {
+    if (!entitlement.capabilities[movie ? 'videoDownload' : 'audioDownload']) return 'DOWNLOAD_NOT_ALLOWED';
+    if (!media.downloadEnabled) return 'DOWNLOAD_DISABLED';
   }
   return null;
 }

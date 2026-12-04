@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DEFAULT_MEMBERSHIP_PLANS } from '../src/domain/membershipCatalog.js';
-import { FREE_CAPABILITIES, entitlementFromSubscriptions } from '../src/domain/entitlements.js';
+import { FREE_CAPABILITIES, entitlementFromSubscriptions, mediaAccess } from '../src/domain/entitlements.js';
 
 test('DEFAULT_MEMBERSHIP_PLANS includes Free, Gold, Platinum, Diamond with exact pricing', () => {
   const byName = Object.fromEntries(DEFAULT_MEMBERSHIP_PLANS.map((p) => [p.name, p]));
@@ -54,4 +54,23 @@ test('entitlementFromSubscriptions preserves Free expired guard and resolves hig
   assert.equal(diamond.capabilities.highestQualityAudio, true);
   assert.equal(diamond.capabilities.vipOffers, true);
   assert.equal(diamond.capabilities.audioDownload, true);
+});
+
+test('mediaAccess separates DOWNLOAD_NOT_ALLOWED (plan) from DOWNLOAD_DISABLED (release)', () => {
+  const publishedMedia = {
+    type: 'music',
+    reviewStatus: 'approved',
+    isActive: true,
+    isPublished: true,
+    visibility: 'public',
+    transcodingStatus: 'completed',
+    isPremium: false,
+    downloadEnabled: false,
+  };
+  const goldEnt = { capabilities: DEFAULT_MEMBERSHIP_PLANS[1].capabilities };
+  const platEnt = { capabilities: DEFAULT_MEMBERSHIP_PLANS[2].capabilities };
+
+  assert.equal(mediaAccess({ ...publishedMedia, downloadEnabled: true }, goldEnt, { download: true }), 'DOWNLOAD_NOT_ALLOWED');
+  assert.equal(mediaAccess(publishedMedia, platEnt, { download: true }), 'DOWNLOAD_DISABLED');
+  assert.equal(mediaAccess({ ...publishedMedia, downloadEnabled: true }, platEnt, { download: true }), null);
 });

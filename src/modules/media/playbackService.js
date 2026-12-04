@@ -17,7 +17,17 @@ export async function createMediaGrant(userId, mediaId, { download = false, qual
     .lean();
   const entitlements = await getEntitlements(userId);
   const denied = mediaAccess(media, entitlements, { download });
-  if (denied) throw httpError(403, denied === 'SUBSCRIPTION_REQUIRED' ? 'A subscription is required.' : 'This content is not available.', denied);
+  if (denied) {
+    const msg =
+      denied === 'SUBSCRIPTION_REQUIRED'
+        ? 'A subscription is required.'
+        : denied === 'DOWNLOAD_NOT_ALLOWED'
+        ? 'Offline downloads require a Platinum or Diamond membership.'
+        : denied === 'DOWNLOAD_DISABLED'
+        ? 'Offline downloads are disabled for this release.'
+        : 'This content is not available.';
+    throw httpError(403, msg, denied);
+  }
   const expiresAt = Math.min(Date.now() + 3600_000, media.availableUntil ? new Date(media.availableUntil).getTime() : Infinity, media.isPremium && entitlements.validUntil ? Date.parse(entitlements.validUntil) : Infinity);
   const expiresIn = Math.max(1, Math.floor((expiresAt-Date.now())/1000));
   const accessExpiresAt = new Date(expiresAt).toISOString();
