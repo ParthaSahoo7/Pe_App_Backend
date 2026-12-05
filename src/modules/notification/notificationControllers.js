@@ -99,9 +99,25 @@ export const deleteNotification = async (req, res) => {
   });
 };
 
+export const clearAllNotifications = async (req, res) => {
+  const userId = req.user.userId;
+
+  const result = await Notification.deleteMany({ userId });
+
+  res.json({
+    data: {
+      cleared: true,
+      deletedCount: result.deletedCount || 0,
+      unreadCount: 0,
+    },
+    message: 'All notifications cleared',
+  });
+};
+
 export default {
   getUserNotifications,
   markAsRead,
   markAllAsRead,
   deleteNotification,
+  clearAllNotifications,
 };
