@@ -16,12 +16,18 @@ const validInstallation = (value) => typeof value === 'string' && /^[a-zA-Z0-9_-
 router.get(
   '/settings',
   action(async (req, res) => {
-    const prefs = await Preferences.findOne({ userId: req.user.userId }).lean();
+    const [prefs, deviceCount] = await Promise.all([
+      Preferences.findOne({ userId: req.user.userId }).lean(),
+      Device.countDocuments({ userId: req.user.userId }),
+    ]);
     res.json({
       data: {
         configured: process.env.PUSH_ENABLED === 'true',
         releases: prefs?.releaseNotifications === true,
         orders: prefs?.orderNotifications === true,
+        liveAlerts: prefs?.liveNotifications ?? true,
+        promotions: prefs?.promoNotifications === true,
+        deviceCount,
       },
     });
   })
@@ -34,6 +40,8 @@ router.patch(
     for (const [name, key] of [
       ['releases', 'releaseNotifications'],
       ['orders', 'orderNotifications'],
+      ['liveAlerts', 'liveNotifications'],
+      ['promotions', 'promoNotifications'],
     ]) {
       if (req.body[name] !== undefined) {
         if (typeof req.body[name] !== 'boolean') throw httpError(400, 'Choose a notification preference.');
@@ -42,6 +50,18 @@ router.patch(
     }
     await Preferences.updateOne({ userId: req.user.userId }, { $set: patch }, { upsert: true });
     res.json({ data: { saved: true } });
+  })
+);
+
+router.get(
+  '/devices',
+  action(async (req, res) => {
+    const devices = await Device.find({ userId: req.user.userId })
+      .select('installationId platform deviceName appVersion updatedAt expiresAt -_id')
+      .sort({ updatedAt: -1 })
+      .limit(20)
+      .lean();
+    res.json({ data: devices });
   })
 );
 

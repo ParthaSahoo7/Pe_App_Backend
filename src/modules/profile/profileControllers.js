@@ -1,6 +1,7 @@
 import UserAuth from '../../models/UserAuth.js';
 import UserProfile from '../../models/UserProfile.js';
 import Device from '../../models/PushDevice.js';
+import jwt from 'jsonwebtoken';
 import { httpError } from '../../utils/security.js';
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -118,6 +119,44 @@ export const getAvatarPresignedUrl = async (req, res) => {
   res.json({ data: { presignedUrl, key, publicUrl } });
 };
 
+export const changePassword = async (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  if (typeof currentPassword !== 'string' || !currentPassword) {
+    throw httpError(400, 'Current password is required.');
+  }
+  if (typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 128) {
+    throw httpError(400, 'New password must be between 8 and 128 characters.');
+  }
+  if (currentPassword === newPassword) {
+    throw httpError(400, 'New password must be different from your current password.');
+  }
+
+  const user = await UserAuth.findById(req.user.userId);
+  if (!user || user.isDeleted) {
+    throw httpError(404, 'Account not found.');
+  }
+
+  const matches = await user.matchPassword(currentPassword);
+  if (!matches) {
+    throw httpError(401, 'Current password is incorrect.');
+  }
+
+  user.password = newPassword;
+  user.tokenVersion = (user.tokenVersion ?? 0) + 1;
+  await user.save();
+
+  const token = jwt.sign(
+    { userId: user._id, role: user.role, tokenVersion: user.tokenVersion },
+    process.env.JWT_SECRET_KEY,
+    { expiresIn: '7d' }
+  );
+
+  res.json({
+    data: { changed: true, token },
+    message: 'Password updated successfully.',
+  });
+};
+
 export const deleteAccount = async (req, res) => {
   const userId = req.user.userId;
 
@@ -139,6 +178,7 @@ export const deleteAccount = async (req, res) => {
 export default {
   getProfile,
   updateProfile,
+  changePassword,
   getAvatarPresignedUrl,
   deleteAccount,
 };
