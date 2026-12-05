@@ -33,19 +33,21 @@ const createPlaylist = async (userId, { name, description, mediaItems, thumbnail
     throw new Error('User not found');
   }
 
+  const defaultVisibility = user.role === 'user' ? 'private' : 'public';
+
   const playlist = new Playlist({
     name,
     createdBy: userId,
     creatorType: user.role,
     description: description || '',
     thumbnailUrl: thumbnailUrl || '',
-    visibility: visibility || 'public',
+    visibility: visibility || defaultVisibility,
     mediaItems: mediaItems || [],
   });
 
   await playlist.save();
   log.info(`Playlist created: ${playlist._id}`);
-  return (await playlist.populate({ path: 'mediaItems', select: 'title type thumbnailUrl duration', match: { isDeleted: { $ne: true } } })).populate('createdBy', 'username');
+  return (await playlist.populate({ path: 'mediaItems', select: 'title type thumbnailUrl duration', match: { isDeleted: { $ne: true } } })).populate('createdBy', 'username email role');
 };
 
 const getUserPlaylists = async (userId, queryParams, log) => {
@@ -66,6 +68,16 @@ const getUserPlaylists = async (userId, queryParams, log) => {
         visibility: 'public'
       }
     ];
+  } else if (typeof queryParams?.creatorType === 'string' && queryParams.creatorType.trim()) {
+    const allowedCreatorTypes = queryParams.creatorType
+      .split(',')
+      .map((item) => item.trim().toLowerCase())
+      .filter((item) => ['user', 'admin', 'artist'].includes(item));
+    if (allowedCreatorTypes.length === 1) {
+      query.creatorType = allowedCreatorTypes[0];
+    } else if (allowedCreatorTypes.length > 1) {
+      query.creatorType = { $in: allowedCreatorTypes };
+    }
   }
 
   if (queryParams?.visibility) {
@@ -74,7 +86,7 @@ const getUserPlaylists = async (userId, queryParams, log) => {
 
   const playlists = await Playlist.find(query)
     .populate({ path: 'mediaItems', select: 'title type thumbnailUrl duration streamUrl mediaUrl', match: { isDeleted: { $ne: true } } })
-    .populate('createdBy', 'username')
+    .populate('createdBy', 'username email role')
     .sort({ createdAt: -1 }).limit(100);
 
   return playlists;

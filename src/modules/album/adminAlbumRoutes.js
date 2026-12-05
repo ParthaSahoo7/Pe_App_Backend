@@ -120,7 +120,6 @@ router.post(
       await session.withTransaction(async () => {
         const doc = await Album.findOne({
           _id: albumId,
-          reviewStatus: 'pending',
           reviewRevision: revision,
           isDeleted: { $ne: true },
         }).session(session);
