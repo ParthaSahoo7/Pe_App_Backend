@@ -209,7 +209,6 @@ router.post(
           m.albumTitle = doc.title;
           m.discNumber = 1;
           m.trackNumber = trackPos;
-          if (!m.thumbnailUrl && coverUrl) m.thumbnailUrl = coverUrl;
           if (publishNow && m.transcodingStatus === 'completed') {
             m.reviewStatus = 'approved';
             m.isPublished = true;
@@ -420,7 +419,6 @@ router.post(
         m.albumTitle = doc.title;
         m.discNumber = discNumber;
         m.trackNumber = nextNum;
-        if (!m.thumbnailUrl && doc.coverUrl) m.thumbnailUrl = doc.coverUrl;
         if (albumAlreadyLive && m.transcodingStatus === 'completed') {
           m.reviewStatus = 'approved';
           m.isPublished = true;

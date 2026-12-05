@@ -166,14 +166,14 @@ export async function getPublicAlbumById(albumId, userId = null) {
     summary.tracks.map(async (track) => {
       const thumb = track.thumbnailUrl
         ? await resolveAccessibleImageUrl(track.thumbnailUrl, getS3Client())
-        : resolvedCover;
+        : '';
       const trackTitle = track.title || track.name || 'Untitled Track';
       const resolvedArtistName =
-        track.artistName || track.artist?.name || track.name || album.artistName || album.artist?.name || '';
+        track.artist?.name || track.artistName || track.name || album.artistName || album.artist?.name || '';
       return {
         ...track,
         title: trackTitle,
-        thumbnailUrl: thumb || resolvedCover,
+        thumbnailUrl: thumb || '',
         artistName: resolvedArtistName,
         albumId: String(album._id),
         albumTitle: album.title,
