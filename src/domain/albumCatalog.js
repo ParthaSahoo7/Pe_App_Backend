@@ -35,11 +35,20 @@ export function summarizeAlbumTracks(trackEntries = [], mediaById = new Map()) {
 
   for (let i = 0; i < sortedEntries.length; i += 1) {
     const entry = sortedEntries[i];
-    const id = String(entry?.mediaId?._id || entry?.mediaId || '');
+    const rawRef = entry?.mediaId;
+    const isBsonObjectId =
+      rawRef &&
+      typeof rawRef === 'object' &&
+      (rawRef._bsontype === 'ObjectId' || rawRef._bsontype === 'ObjectID' || rawRef._id === rawRef);
+    const isPopulatedDoc =
+      Boolean(rawRef) &&
+      typeof rawRef === 'object' &&
+      !isBsonObjectId &&
+      Boolean(rawRef._id) &&
+      typeof rawRef.title === 'string';
+    const id = String(isPopulatedDoc ? rawRef._id : rawRef || '');
     if (!id) continue;
-    const media = typeof entry?.mediaId === 'object' && entry?.mediaId?._id
-      ? entry.mediaId
-      : mediaById.get(id);
+    const media = mediaById.get(id) || (isPopulatedDoc ? rawRef : null);
     if (!media) continue;
 
     const discNumber = Math.max(1, Number(entry?.discNumber) || Number(media.discNumber) || 1);

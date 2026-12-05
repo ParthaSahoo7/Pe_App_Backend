@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import mongoose from 'mongoose';
 import {
   ALBUM_TYPES,
   normalizeAlbumType,
@@ -54,6 +55,60 @@ test('summarizeAlbumTracks orders across discs and inherits isPremium and downlo
   );
   assert.equal(allPremium.isPremium, true);
   assert.equal(allPremium.downloadEnabled, true);
+});
+
+test('summarizeAlbumTracks resolves mediaById even when entry.mediaId is a Mongoose ObjectId', () => {
+  const oid1 = new mongoose.Types.ObjectId();
+  const oid2 = new mongoose.Types.ObjectId();
+  const mediaById = new Map([
+    [
+      String(oid1),
+      {
+        _id: oid1,
+        title: 'Neon Horizon',
+        duration: 215,
+        thumbnailUrl: 'https://example.com/track1.jpg',
+        artistName: 'Kaito',
+        isPremium: true,
+        downloadEnabled: true,
+      },
+    ],
+    [
+      String(oid2),
+      {
+        _id: oid2,
+        title: 'Midnight Echo',
+        duration: 185,
+        thumbnailUrl: 'https://example.com/track2.jpg',
+        artistName: 'Nova',
+        isPremium: false,
+        downloadEnabled: true,
+      },
+    ],
+  ]);
+
+  const summary = summarizeAlbumTracks(
+    [
+      { mediaId: oid1, discNumber: 1, trackNumber: 1 },
+      { mediaId: oid2, discNumber: 1, trackNumber: 2 },
+    ],
+    mediaById
+  );
+
+  assert.equal(summary.trackCount, 2);
+  assert.equal(summary.totalDuration, 400);
+  assert.deepEqual(
+    summary.tracks.map((t) => t.title),
+    ['Neon Horizon', 'Midnight Echo']
+  );
+  assert.deepEqual(
+    summary.tracks.map((t) => t.thumbnailUrl),
+    ['https://example.com/track1.jpg', 'https://example.com/track2.jpg']
+  );
+  assert.deepEqual(
+    summary.tracks.map((t) => t.artistName),
+    ['Kaito', 'Nova']
+  );
 });
 
 test('publicAlbum enforces approved, published, active, non-deleted public filter', () => {
