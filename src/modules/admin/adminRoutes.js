@@ -75,12 +75,15 @@ import { releaseInventory } from '../store/storeServices.js';
 import { S3Client, GetObjectCommand, DeleteObjectsCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import analyticsRoutes from './analyticsRoutes.js';
+import adminAlbumRoutes from '../album/adminAlbumRoutes.js';
+import Album from '../../models/Album.js';
 import { createPublicImagePresignedUpload, resolveAccessibleImageUrl } from '../../utils/s3ImageUrl.js';
 
 const s3Client = new S3Client({ region: process.env.AWS_REGION });
 const router = express.Router();
 router.use(authorizeUser, requireRole('admin'));
 router.use('/analytics', analyticsRoutes);
+router.use('/albums', adminAlbumRoutes);
 const action=fn=>(req,res,next)=>Promise.resolve(fn(req,res)).catch(next);
 const id=value=>{if(!mongoose.isValidObjectId(value))throw httpError(400,'Invalid ID.');return value;};
 const pick=(body,keys)=>Object.fromEntries(keys.filter(k=>body[k]!==undefined).map(k=>[k,body[k]]));
@@ -117,7 +120,7 @@ async function audited(req, action, target, fields, mutation, extraMeta = {}) {
   }
 }
 router.get('/overview',action(async(req,res)=>{
- const [applications,review,processing,published,orders,artists]=await Promise.all([Application.countDocuments({status:'pending'}),Media.countDocuments({reviewStatus:'pending'}),Media.countDocuments({transcodingStatus:{$in:['pending','processing']}}),Media.countDocuments({isPublished:true,reviewStatus:'approved'}),Order.countDocuments({status:'paid'}),ReleaseArtist.countDocuments({isActive:true})]);res.json({data:{applications,review,processing,published,orders,artists}});
+ const [applications,review,processing,published,orders,artists,albums]=await Promise.all([Application.countDocuments({status:'pending'}),Media.countDocuments({reviewStatus:'pending'}),Media.countDocuments({transcodingStatus:{$in:['pending','processing']}}),Media.countDocuments({isPublished:true,reviewStatus:'approved'}),Order.countDocuments({status:'paid'}),ReleaseArtist.countDocuments({isActive:true}),Album.countDocuments({reviewStatus:'pending',isDeleted:{$ne:true}})]);res.json({data:{applications,review,processing,published,orders,artists,albums}});
 }));
 router.get('/artists', action(async (req, res) => {
   const artists = await ReleaseArtist.find()

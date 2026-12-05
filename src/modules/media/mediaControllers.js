@@ -144,6 +144,9 @@ const completeUploadController = async (req, res) => {
       name,
       lyricsText,
       lyricsLanguage,
+      albumId,
+      discNumber,
+      trackNumber,
     } = req.body;
     const userId = req.user.userId;
 
@@ -172,6 +175,9 @@ const completeUploadController = async (req, res) => {
       name,
       lyricsText,
       lyricsLanguage,
+      albumId,
+      discNumber,
+      trackNumber,
     });
 
     return res.status(200).json(

@@ -6,6 +6,7 @@ import { S3Client, GetObjectCommand } from '@aws-sdk/client-s3';
 import Media from '../../models/Media.js';
 import Artist from '../../models/Artist.js';
 import RadioStation from '../../models/RadioStation.js';
+import Album from '../../models/Album.js';
 import {
   buildVersionToken,
   detectImageMimeType,
@@ -167,6 +168,19 @@ router.get('/artist/:id/cover', async (req, res) => {
       .select('profilePicture')
       .lean();
     return await streamDynamicCover(res, artist?.profilePicture || '');
+  } catch {
+    return sendDefaultCover(res);
+  }
+});
+
+router.get('/album/:id/cover', async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.isValidObjectId(id)) return sendDefaultCover(res);
+    const album = await Album.findOne({ _id: id, isDeleted: { $ne: true }, isActive: { $ne: false }, isPublished: true })
+      .select('coverUrl')
+      .lean();
+    return await streamDynamicCover(res, album?.coverUrl || '');
   } catch {
     return sendDefaultCover(res);
   }
@@ -369,6 +383,76 @@ router.get('/artist/:id', async (req, res, next) => {
         imageHeight: 1200,
         ogType: 'profile',
         badgeLabel: 'ARTIST · MUSIC COLLISION RADIO',
+        deepLinkUrl,
+      })
+    );
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get('/album/:id', async (req, res, next) => {
+  try {
+    const publicOrigin = resolvePublicOrigin(req);
+    const { id } = req.params;
+    const encodedId = encodeURIComponent(id);
+    const canonicalUrl = `${publicOrigin}/share/album/${encodedId}`;
+    const deepLinkUrl = `com.peententainment.musicapp://album/${encodedId}`;
+
+    let album = null;
+    if (mongoose.isValidObjectId(id)) {
+      album = await Album.findOne({
+        _id: id,
+        isDeleted: { $ne: true },
+        isActive: { $ne: false },
+        isPublished: true,
+        visibility: { $in: ['public', 'unlisted'] },
+      })
+        .select('title albumType artistName coverUrl description trackCount genres updatedAt createdAt')
+        .populate('artist', 'name')
+        .lean();
+    }
+
+    if (!album) {
+      return sendShareHtml(
+        res,
+        renderShareHtml({
+          title: 'Album · Music Collision Radio',
+          description: 'Explore albums, EPs, and singles on Music Collision Radio.',
+          canonicalUrl,
+          imageUrl: normalizeShareImageUrl('', publicOrigin),
+          imageType: 'image/png',
+          imageWidth: 1024,
+          imageHeight: 1024,
+          badgeLabel: 'ALBUM · MUSIC COLLISION RADIO',
+          deepLinkUrl: 'com.peententainment.musicapp://home',
+        })
+      );
+    }
+
+    const artistName = album.artistName || album.artist?.name || 'Music Collision Radio';
+    const typeLabel = String(album.albumType || 'album').toUpperCase();
+    const rawCover = album.coverUrl || '';
+    const version = buildVersionToken(album);
+    const dynamicImageUrl = rawCover
+      ? `${publicOrigin}/share/album/${encodedId}/cover?v=${version}`
+      : normalizeShareImageUrl('', publicOrigin);
+
+    return sendShareHtml(
+      res,
+      renderShareHtml({
+        title: album.title || 'Album',
+        subtitle: `${artistName} · ${album.trackCount || 0} tracks`,
+        description:
+          truncatePreviewText(album.description, 160) ||
+          `Listen to "${album.title}" (${typeLabel}) by ${artistName} on Music Collision Radio.`,
+        canonicalUrl,
+        imageUrl: dynamicImageUrl,
+        imageType: rawCover ? detectImageMimeType(rawCover) : 'image/png',
+        imageWidth: 1200,
+        imageHeight: 1200,
+        ogType: 'music.album',
+        badgeLabel: `${typeLabel} · MUSIC COLLISION RADIO`,
         deepLinkUrl,
       })
     );

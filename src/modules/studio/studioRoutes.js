@@ -10,7 +10,11 @@ import User from '../../models/UserAuth.js';
 import Audit from '../../models/AuditEvent.js';
 import {httpError} from '../../utils/security.js';
 import {parseLyrics} from '../../domain/lyrics.js';
+import Album from '../../models/Album.js';
+import {recalculateAlbumMetrics} from '../album/albumServices.js';
+import studioAlbumRoutes from '../album/studioAlbumRoutes.js';
 const router=express.Router();router.use(authorizeUser);
+router.use('/albums', studioAlbumRoutes);
 const action=fn=>(req,res,next)=>Promise.resolve(fn(req,res)).catch(next);
 const id=value=>{if(typeof value!=='string'||!mongoose.isValidObjectId(value))throw httpError(400,'Invalid ID.');return value;};
 const text=(value,name,max,required=false)=>{if(typeof value!=='string'||value.length>max||(required&&!value.trim()))throw httpError(400,`Enter a valid ${name}.`);return value.trim();};
@@ -133,6 +137,7 @@ router.post('/reviews/:id',requireRole('admin'),action(async(req,res)=>{
   if(decision==='approved')for(const key of ['isPremium','downloadEnabled'])if(req.body[key]!==undefined)doc[key]=req.body[key];
   Object.assign(doc,{...(decision==='approved'?{isActive:true}:{}),reviewStatus:decision,reviewNote:note,reviewedAt:new Date(),reviewedBy:req.user.userId,isPublished:decision==='approved',visibility:decision==='approved'?'public':'private'});await doc.save({session});
   if(decision==='approved')await Artist.updateOne({ownerId:doc.uploadedBy},{$addToSet:{media:doc._id}},{session});
+  if(doc.albumId){const parentAlbum=await Album.findById(doc.albumId).session(session);if(parentAlbum){await recalculateAlbumMetrics(parentAlbum,session);await parentAlbum.save({session});}}
  });res.json({data:{reviewed:true}});
 }));
 export default router;

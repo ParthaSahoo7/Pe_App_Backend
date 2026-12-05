@@ -39,6 +39,8 @@ import Media from '../../models/Media.js';
 import MediaVariant from '../../models/MediaVariant.js';
 import UserAuth from '../../models/UserAuth.js';
 import Artist from '../../models/Artist.js';
+import Album from '../../models/Album.js';
+import { recalculateAlbumMetrics } from '../album/albumServices.js';
 import { parseLyrics } from '../../domain/lyrics.js';
 import { createRequestLogger } from '../../utils/requestLogger.js';
 import { httpError } from '../../utils/security.js';
@@ -140,7 +142,7 @@ const getPresignedUrls = async (userId, uploadId, key, partNumbers) => {
   return urls;
 };
 
-const completeUpload = async (userId, { uploadId, key, title, description, type, genres, tags, parts, thumbnailKey, thumbnailUrl, visibility, isPremium, downloadEnabled, artistId, name, lyricsText, lyricsLanguage }) => {
+const completeUpload = async (userId, { uploadId, key, title, description, type, genres, tags, parts, thumbnailKey, thumbnailUrl, visibility, isPremium, downloadEnabled, artistId, name, lyricsText, lyricsLanguage, albumId, discNumber, trackNumber }) => {
   const log = createRequestLogger({ userId });
   log.info(`Completing multipart upload for key: ${key}`);
 
@@ -193,6 +195,17 @@ const completeUpload = async (userId, { uploadId, key, title, description, type,
 
   // Resolve artist record if specified
   let resolvedArtistId = artistId || null;
+  let targetAlbum = null;
+  if (albumId) {
+    targetAlbum = await Album.findOne({
+      _id: albumId,
+      isDeleted: { $ne: true },
+      ...(uploaderType === 'admin' ? {} : { uploadedBy: userId }),
+    });
+    if (targetAlbum) {
+      resolvedArtistId = resolvedArtistId || targetAlbum.artist;
+    }
+  }
   if (!resolvedArtistId && name) {
     try {
       const matched = await Artist.findOne({ name: new RegExp(`^${name.trim()}$`, 'i') });
@@ -200,11 +213,18 @@ const completeUpload = async (userId, { uploadId, key, title, description, type,
     } catch (_) {}
   }
 
+  const parsedDisc = Math.max(1, Math.min(99, parseInt(discNumber, 10) || 1));
+  const nextAlbumTrack = targetAlbum
+    ? (targetAlbum.tracks || []).reduce((max, t) => Math.max(max, Number(t.trackNumber) || 0), 0) + 1
+    : 1;
+  const parsedTrack = Math.max(1, parseInt(trackNumber, 10) || nextAlbumTrack);
+
   const media = new Media({
     uploadedBy: userId,
     uploaderType,
     artist: resolvedArtistId,
-    artistName: name ? name.trim() : '',
+    artistName: (name ? name.trim() : '') || targetAlbum?.artistName || '',
+    ...(targetAlbum ? { albumId: targetAlbum._id, albumTitle: targetAlbum.title, discNumber: parsedDisc, trackNumber: parsedTrack } : {}),
     s3KeyOriginal: key,
     uploadId,
     title,
@@ -212,18 +232,26 @@ const completeUpload = async (userId, { uploadId, key, title, description, type,
     type,
     genres: Array.isArray(genres) ? genres : (typeof genres === 'string' ? genres.split(',') : []),
     tags: Array.isArray(tags) ? tags : (typeof tags === 'string' ? tags.split(',') : []),
-    thumbnailUrl: finalThumbnailUrl,
-    visibility: selectedVisibility,
+    thumbnailUrl: finalThumbnailUrl || targetAlbum?.coverUrl || '',
+    visibility: targetAlbum && uploaderType !== 'admin' ? 'private' : selectedVisibility,
     isPremium: isPrem,
     downloadEnabled: downloadEnabled === undefined ? true : Boolean(downloadEnabled === true || downloadEnabled === 'true'),
-    isPublished: selectedVisibility === 'public' || selectedVisibility === 'unlisted',
-    reviewStatus: isApproved ? 'approved' : 'draft',
-    ...(isApproved ? { reviewedAt: new Date(), reviewedBy: userId } : {}),
+    isPublished: targetAlbum && uploaderType !== 'admin' ? false : (selectedVisibility === 'public' || selectedVisibility === 'unlisted'),
+    reviewStatus: targetAlbum && uploaderType !== 'admin' ? 'draft' : (isApproved ? 'approved' : 'draft'),
+    ...(!(targetAlbum && uploaderType !== 'admin') && isApproved ? { reviewedAt: new Date(), reviewedBy: userId } : {}),
     ...(parsedLyrics ? { lyrics: parsedLyrics } : {}),
     transcodingStatus: 'processing',
   });
 
   await media.save();
+
+  if (targetAlbum) {
+    try {
+      targetAlbum.tracks.push({ mediaId: media._id, discNumber: parsedDisc, trackNumber: parsedTrack });
+      await recalculateAlbumMetrics(targetAlbum);
+      await targetAlbum.save();
+    } catch (_) {}
+  }
 
   // Link media item to artist discography if artist identified
   if (resolvedArtistId) {

@@ -21,6 +21,10 @@ const MediaSchema = new Schema({
   lyrics: { language: String, text: String, lines: [{ time: Number, text: String }] },
   artist: { type: Schema.Types.ObjectId, ref: 'Artist' },
   artistName: { type: String },
+  albumId: { type: Schema.Types.ObjectId, ref: 'Album', index: true },
+  albumTitle: { type: String, trim: true },
+  discNumber: { type: Number, default: 1, min: 1 },
+  trackNumber: { type: Number, default: 1, min: 1 },
   title: { type: String, required: true },
   description: { type: String },
   type: {

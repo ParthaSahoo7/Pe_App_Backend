@@ -88,7 +88,7 @@ export async function createMediaGrant(userId, mediaId, { download = false, qual
   void (download
     ? recordDownloadGrant({ userId, media, quality: rendition?.quality || quality })
     : recordPlayStart({ userId, media }));
-  return { mediaId: String(media._id), title: media.title, artist: artistName, artistName, artwork: media.thumbnailUrl, type: media.type, duration: media.duration || 0,
+  return { mediaId: String(media._id), title: media.title, artist: artistName, artistName, albumId: media.albumId ? String(media.albumId) : null, album: media.albumTitle || '', discNumber: media.discNumber || 1, trackNumber: media.trackNumber || 1, artwork: media.thumbnailUrl, type: media.type, duration: media.duration || 0,
     url, headers, mimeType, streamQuality, streamOptions:options, selectedStreamQuality:selected?.quality, accessExpiresAt, offlineExpiresAt: download ? new Date(until).toISOString() : null,
     bytes: actualBytes || rendition?.bytes || media.downloadBytes || 0, quality: rendition?.quality, qualityLabel: rendition?.label, lyrics: media.lyrics, serverTime: new Date().toISOString() };
 }

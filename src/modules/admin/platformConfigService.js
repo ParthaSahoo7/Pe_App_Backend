@@ -13,6 +13,7 @@ export const DEFAULT_HOME_SECTION_ORDER = [
   'trending',
   'newlyAdded',
   'music',
+  'albums',
   'movies',
   'podcasts',
   'playlists',
