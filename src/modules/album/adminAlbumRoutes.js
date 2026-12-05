@@ -6,7 +6,11 @@ import Artist from '../../models/Artist.js';
 import Media from '../../models/Media.js';
 import Audit from '../../models/AuditEvent.js';
 import { httpError } from '../../utils/security.js';
-import { recalculateAlbumMetrics, resolveAlbumCover, resolveAlbumListCovers } from './albumServices.js';
+import {
+  hydrateAlbumListMetrics,
+  recalculateAlbumMetrics,
+  resolveAlbumCover,
+} from './albumServices.js';
 
 const router = express.Router();
 router.use(authorizeUser, requireRole('admin'));
@@ -42,7 +46,7 @@ router.get(
       .limit(30)
       .lean();
 
-    res.json({ data: await resolveAlbumListCovers(albums) });
+    res.json({ data: await hydrateAlbumListMetrics(albums) });
   })
 );
 
@@ -57,18 +61,34 @@ router.get(
 
     const trackIds = (album.tracks || []).map((t) => t.mediaId).filter(Boolean);
     const mediaDocs = await Media.find({ _id: { $in: trackIds }, isDeleted: { $ne: true } })
-      .select('title duration isPremium downloadEnabled thumbnailUrl reviewStatus transcodingStatus isPublished discNumber trackNumber artistName')
+      .select('title duration isPremium downloadEnabled thumbnailUrl reviewStatus transcodingStatus isPublished discNumber trackNumber artist artistName name')
+      .populate('artist', 'name profilePicture')
       .lean();
     const byId = new Map(mediaDocs.map((m) => [String(m._id), m]));
 
     const tracks = (album.tracks || [])
       .map((entry) => {
         const m = byId.get(String(entry.mediaId));
-        return m ? { ...m, discNumber: entry.discNumber || 1, trackNumber: entry.trackNumber || 1 } : null;
+        if (!m) return null;
+        return {
+          ...m,
+          artistName: m.artistName || m.artist?.name || m.name || album.artistName || album.artist?.name || '',
+          discNumber: entry.discNumber || 1,
+          trackNumber: entry.trackNumber || 1,
+        };
       })
       .filter(Boolean);
 
-    res.json({ data: { album: await resolveAlbumCover(album), tracks } });
+    res.json({
+      data: {
+        album: await resolveAlbumCover({
+          ...album,
+          trackCount: tracks.length,
+          totalDuration: tracks.reduce((sum, t) => sum + (Number(t.duration) || 0), 0),
+        }),
+        tracks,
+      },
+    });
   })
 );
 

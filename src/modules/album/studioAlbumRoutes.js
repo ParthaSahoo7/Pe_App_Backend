@@ -9,9 +9,21 @@ import Audit from '../../models/AuditEvent.js';
 import { httpError } from '../../utils/security.js';
 import { ALBUM_TYPES, normalizeAlbumType } from '../../domain/albumCatalog.js';
 import { ALLOWED_IMAGE_CONTENT_TYPES, createPublicImagePresignedUpload } from '../../utils/s3ImageUrl.js';
-import { recalculateAlbumMetrics, resolveAlbumCover, resolveAlbumListCovers } from './albumServices.js';
+import {
+  hydrateAlbumListMetrics,
+  recalculateAlbumMetrics,
+  resolveAlbumCover,
+  resolveAlbumListCovers,
+} from './albumServices.js';
 
-const s3Client = process.env.AWS_REGION ? new S3Client({ region: process.env.AWS_REGION }) : null;
+let cachedS3Client = null;
+function getS3Client() {
+  if (cachedS3Client) return cachedS3Client;
+  const region = process.env.AWS_REGION?.trim();
+  if (!region) return null;
+  cachedS3Client = new S3Client({ region });
+  return cachedS3Client;
+}
 const router = express.Router();
 router.use(authorizeUser);
 
@@ -94,7 +106,8 @@ router.post(
   '/cover-upload',
   action(async (req, res) => {
     await requireCreator(req);
-    if (!s3Client || !process.env.AWS_S3_BUCKET || !process.env.AWS_S3_BUCKET_URL) {
+    const s3 = getS3Client();
+    if (!s3 || !process.env.AWS_S3_BUCKET) {
       throw httpError(503, 'Image upload storage is not configured.');
     }
     const filename = cleanText(req.body.filename || 'album-cover.jpg', 'filename', 180, true);
@@ -102,7 +115,7 @@ router.post(
     if (!ALLOWED_IMAGE_CONTENT_TYPES.includes(contentType)) {
       throw httpError(400, 'Choose a JPEG, PNG, WebP, GIF, or AVIF image.');
     }
-    const data = await createPublicImagePresignedUpload(s3Client, {
+    const data = await createPublicImagePresignedUpload(s3, {
       folder: 'albums',
       filename,
       contentType,
@@ -124,7 +137,7 @@ router.get(
       .sort({ updatedAt: -1, _id: -1 })
       .limit(100)
       .lean();
-    res.json({ data: await resolveAlbumListCovers(albums) });
+    res.json({ data: await hydrateAlbumListMetrics(albums) });
   })
 );
 
@@ -239,13 +252,15 @@ router.get(
 
     const [attachedTracks, candidateTracks, artists] = await Promise.all([
       Media.find({ _id: { $in: attachedIds }, isDeleted: { $ne: true } })
-        .select('title duration isPremium downloadEnabled thumbnailUrl reviewStatus transcodingStatus isPublished discNumber trackNumber artistName')
+        .select('title duration isPremium downloadEnabled thumbnailUrl reviewStatus transcodingStatus isPublished discNumber trackNumber artist artistName name')
+        .populate('artist', 'name profilePicture')
         .lean(),
       Media.find({
         ...trackFilter,
         _id: { $nin: attachedIds },
       })
-        .select('title duration isPremium downloadEnabled thumbnailUrl reviewStatus transcodingStatus isPublished artistName albumId albumTitle createdAt')
+        .select('title duration isPremium downloadEnabled thumbnailUrl reviewStatus transcodingStatus isPublished artist artistName name albumId albumTitle createdAt')
+        .populate('artist', 'name profilePicture')
         .sort({ createdAt: -1 })
         .limit(80)
         .lean(),
@@ -254,7 +269,13 @@ router.get(
         : [],
     ]);
 
-    const byId = new Map(attachedTracks.map((m) => [String(m._id), m]));
+    const albumFallbackArtist = album.artistName || album.artist?.name || '';
+    const withArtistName = (m) => ({
+      ...m,
+      artistName: m.artistName || m.artist?.name || m.name || albumFallbackArtist,
+    });
+
+    const byId = new Map(attachedTracks.map((m) => [String(m._id), withArtistName(m)]));
     const orderedTracks = (album.tracks || [])
       .map((entry) => {
         const m = byId.get(String(entry.mediaId));
@@ -264,9 +285,16 @@ router.get(
 
     res.json({
       data: {
-        album: await resolveAlbumCover(album),
+        album: await resolveAlbumCover({
+          ...album,
+          trackCount: orderedTracks.length,
+          totalDuration: orderedTracks.reduce((sum, t) => sum + (Number(t.duration) || 0), 0),
+        }),
         tracks: orderedTracks,
-        availableTracks: candidateTracks,
+        availableTracks: candidateTracks.map((t) => ({
+          ...t,
+          artistName: t.artistName || t.artist?.name || t.name || '',
+        })),
         artists,
       },
     });
@@ -382,6 +410,8 @@ router.post(
         (doc.tracks || []).reduce((max, t) => Math.max(max, Number(t.trackNumber) || 0), 0) + 1;
       const byId = new Map(mediaDocs.map((m) => [String(m._id), m]));
 
+      const albumAlreadyLive = isAdmin && doc.reviewStatus === 'approved' && doc.isPublished === true;
+      const publishedMediaIds = [];
       for (const mId of toAdd) {
         const m = byId.get(String(mId));
         if (!m) continue;
@@ -391,8 +421,25 @@ router.post(
         m.discNumber = discNumber;
         m.trackNumber = nextNum;
         if (!m.thumbnailUrl && doc.coverUrl) m.thumbnailUrl = doc.coverUrl;
+        if (albumAlreadyLive && m.transcodingStatus === 'completed') {
+          m.reviewStatus = 'approved';
+          m.isPublished = true;
+          m.visibility = 'public';
+          m.isActive = true;
+          m.reviewedAt = new Date();
+          m.reviewedBy = req.user.userId;
+          publishedMediaIds.push(m._id);
+        }
         await m.save({ session });
         nextNum += 1;
+      }
+
+      if (publishedMediaIds.length > 0 && doc.artist) {
+        await Artist.updateOne(
+          { _id: doc.artist },
+          { $addToSet: { media: { $each: publishedMediaIds } } },
+          { session }
+        );
       }
 
       await recalculateAlbumMetrics(doc, session);

@@ -1,6 +1,8 @@
 import { MediaConvertClient, CreateJobCommand, GetJobCommand } from '@aws-sdk/client-mediaconvert';
 import { S3Client, HeadObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
+import Album from '../../models/Album.js';
 import Media from '../../models/Media.js';
+import { recalculateAlbumMetrics } from '../album/albumServices.js';
 const client = () => new MediaConvertClient({ region: process.env.AWS_REGION, endpoint: process.env.AWS_MEDIACONVERT_ENDPOINT });
 const s3 = () => new S3Client({ region: process.env.AWS_REGION });
 export function mediaJobSettings(media, bucket) {
@@ -52,6 +54,15 @@ export async function reconcileMedia(id) {
  media.downloadS3Key = key; media.downloadBytes = head.ContentLength; media.downloadMimeType = media.type === 'movie' ? 'video/mp4' : 'audio/mp4';
  media.duration = Math.max(...(job.OutputGroupDetails || []).flatMap(g => (g.OutputDetails || []).map(o => (o.DurationInMs || 0) / 1000)), 0);
  media.transcodingStatus = 'completed'; await media.save();
+ if (media.albumId) {
+  try {
+   const albumDoc = await Album.findById(media.albumId);
+   if (albumDoc) {
+    await recalculateAlbumMetrics(albumDoc);
+    await albumDoc.save();
+   }
+  } catch {}
+ }
 }
 export async function reconcileIngest() {
  let failures = 0;

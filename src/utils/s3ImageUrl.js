@@ -34,7 +34,12 @@ export async function createPublicImagePresignedUpload(
     ContentType: resolvedType,
   });
   const presignedUrl = await getSignedUrl(s3Client, command, { expiresIn: 3600 });
-  const baseUrl = (process.env.AWS_S3_BUCKET_URL || '').trim().replace(/\/+$/, '');
+  const rawBase = (process.env.AWS_S3_BUCKET_URL || '').trim().replace(/\/+$/, '');
+  const fallbackBase =
+    process.env.AWS_S3_BUCKET && process.env.AWS_REGION
+      ? `https://${process.env.AWS_S3_BUCKET}.s3.${process.env.AWS_REGION}.amazonaws.com`
+      : '';
+  const baseUrl = rawBase || fallbackBase;
   const publicUrl = encodeURI(`${baseUrl}/${key}`);
 
   return { presignedUrl, key, publicUrl, contentType: resolvedType };

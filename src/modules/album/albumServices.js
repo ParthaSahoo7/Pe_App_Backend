@@ -9,19 +9,63 @@ import { normalizeAlbumType, summarizeAlbumTracks } from '../../domain/albumCata
 import { resolveAccessibleImageUrl } from '../../utils/s3ImageUrl.js';
 import { httpError } from '../../utils/security.js';
 
-const s3Client = process.env.AWS_REGION ? new S3Client({ region: process.env.AWS_REGION }) : null;
+let cachedS3Client = null;
+function getS3Client() {
+  if (cachedS3Client) return cachedS3Client;
+  const region = process.env.AWS_REGION?.trim();
+  if (!region) return null;
+  cachedS3Client = new S3Client({ region });
+  return cachedS3Client;
+}
 
 export async function resolveAlbumCover(album) {
   if (!album || typeof album !== 'object') return album;
   if (!album.coverUrl) return album;
   return {
     ...album,
-    coverUrl: await resolveAccessibleImageUrl(album.coverUrl, s3Client),
+    coverUrl: await resolveAccessibleImageUrl(album.coverUrl, getS3Client()),
   };
 }
 
 export async function resolveAlbumListCovers(albums = []) {
   return Promise.all((Array.isArray(albums) ? albums : []).map(resolveAlbumCover));
+}
+
+export async function hydrateAlbumListMetrics(albums = []) {
+  const list = Array.isArray(albums) ? albums : [];
+  if (!list.length) return [];
+
+  const mediaIds = [];
+  for (const alb of list) {
+    for (const entry of alb?.tracks || []) {
+      if (entry?.mediaId) mediaIds.push(entry.mediaId);
+    }
+  }
+
+  let byId = new Map();
+  if (mediaIds.length > 0) {
+    const mediaList = await Media.find({ _id: { $in: mediaIds }, isDeleted: { $ne: true } })
+      .select('title duration isPremium downloadEnabled thumbnailUrl discNumber trackNumber')
+      .lean();
+    byId = new Map(mediaList.map((m) => [String(m._id), m]));
+  }
+
+  const hydrated = list.map((alb) => {
+    const summary = summarizeAlbumTracks(alb?.tracks || [], byId);
+    const hasEntries = (alb?.tracks || []).length > 0;
+    return {
+      ...alb,
+      artistName: alb.artistName || alb.artist?.name || '',
+      coverUrl: alb.coverUrl || summary.tracks[0]?.thumbnailUrl || '',
+      trackCount: hasEntries ? summary.trackCount : (alb.trackCount || 0),
+      totalDuration: summary.totalDuration > 0 ? summary.totalDuration : (alb.totalDuration || 0),
+      isPremium: hasEntries ? summary.isPremium : Boolean(alb.isPremium),
+      hasPremiumTracks: hasEntries ? summary.hasPremiumTracks : Boolean(alb.isPremium),
+      downloadEnabled: hasEntries ? summary.downloadEnabled : (alb.downloadEnabled !== false),
+    };
+  });
+
+  return resolveAlbumListCovers(hydrated);
 }
 
 export async function recalculateAlbumMetrics(albumDoc, session = null) {
@@ -81,20 +125,19 @@ export async function listPublicAlbums({ page = 1, limit = 20, type = '', artist
     .limit(cleanLimit)
     .lean();
 
-  const normalized = await resolveAlbumListCovers(
+  return hydrateAlbumListMetrics(
     rows.map((a) => ({
       ...a,
       artistName: a.artistName || a.artist?.name || '',
     }))
   );
-  return normalized;
 }
 
 export async function getArtistPublicAlbums(artistId) {
   const rows = await Album.find({ ...publicAlbum(), artist: artistId })
     .sort({ releaseDate: -1, _id: -1 })
     .lean();
-  return resolveAlbumListCovers(rows);
+  return hydrateAlbumListMetrics(rows);
 }
 
 export async function getPublicAlbumById(albumId, userId = null) {
@@ -116,18 +159,22 @@ export async function getPublicAlbumById(albumId, userId = null) {
   const summary = summarizeAlbumTracks(album.tracks || [], byId);
   const resolvedCover = await resolveAccessibleImageUrl(
     album.coverUrl || summary.tracks[0]?.thumbnailUrl || '',
-    s3Client
+    getS3Client()
   );
 
   const enrichedTracks = await Promise.all(
     summary.tracks.map(async (track) => {
       const thumb = track.thumbnailUrl
-        ? await resolveAccessibleImageUrl(track.thumbnailUrl, s3Client)
+        ? await resolveAccessibleImageUrl(track.thumbnailUrl, getS3Client())
         : resolvedCover;
+      const trackTitle = track.title || track.name || 'Untitled Track';
+      const resolvedArtistName =
+        track.artistName || track.artist?.name || track.name || album.artistName || album.artist?.name || '';
       return {
         ...track,
+        title: trackTitle,
         thumbnailUrl: thumb || resolvedCover,
-        artistName: track.artistName || track.artist?.name || album.artistName || album.artist?.name || '',
+        artistName: resolvedArtistName,
         albumId: String(album._id),
         albumTitle: album.title,
       };
