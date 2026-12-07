@@ -3,11 +3,55 @@ import UserProfile from '../../models/UserProfile.js';
 import Device from '../../models/PushDevice.js';
 import jwt from 'jsonwebtoken';
 import { httpError } from '../../utils/security.js';
-import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
+import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
-import { v4 as uuidv4 } from 'uuid';
+import {
+  ALLOWED_IMAGE_CONTENT_TYPES,
+  createPublicImagePresignedUpload,
+} from '../../utils/s3ImageUrl.js';
+import { extractS3Location } from '../../domain/sharePreview.js';
+import { normalizeHttpsUrlField } from '../../domain/studioProfile.js';
 
-const s3Client = new S3Client({ region: process.env.AWS_REGION });
+let cachedS3Client = null;
+function getS3Client() {
+  if (cachedS3Client) return cachedS3Client;
+  const region = process.env.AWS_REGION?.trim();
+  if (!region) return null;
+  cachedS3Client = new S3Client({ region });
+  return cachedS3Client;
+}
+
+function canonicalizeAvatarUrl(rawUrl) {
+  const clean = normalizeHttpsUrlField(rawUrl, 'Avatar URL');
+  const s3Loc = extractS3Location(clean);
+  if (!s3Loc) return clean;
+  try {
+    const parsed = new URL(clean);
+    parsed.search = '';
+    return parsed.toString();
+  } catch {
+    return clean;
+  }
+}
+
+async function resolveUserAvatarUrl(rawUrl, s3Client) {
+  if (typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  const s3Loc = extractS3Location(trimmed);
+  if (!s3Loc || !s3Client) {
+    return trimmed;
+  }
+  try {
+    return await getSignedUrl(
+      s3Client,
+      new GetObjectCommand({ Bucket: s3Loc.bucket, Key: s3Loc.key }),
+      { expiresIn: 3600 }
+    );
+  } catch {
+    return trimmed;
+  }
+}
 
 export const getProfile = async (req, res) => {
   const userId = req.user.userId;
@@ -19,6 +63,8 @@ export const getProfile = async (req, res) => {
   if (!auth) {
     throw httpError(404, 'User not found.');
   }
+
+  const avatarUrl = await resolveUserAvatarUrl(profile?.avatarUrl || '', getS3Client());
 
   const combined = {
     _id: auth._id,
@@ -34,7 +80,7 @@ export const getProfile = async (req, res) => {
     isEmailVerified: auth.isEmailVerified,
     isPhoneVerified: auth.isPhoneVerified,
     bio: profile?.bio || '',
-    avatarUrl: profile?.avatarUrl || '',
+    avatarUrl,
     loyaltyPoints: profile?.loyaltyPoints || 100,
     loyaltyTier: profile?.loyaltyTier || 'Bronze',
     language: profile?.language || 'en',
@@ -67,7 +113,10 @@ export const updateProfile = async (req, res) => {
 
   const profileUpdates = {};
   if (bio !== undefined) profileUpdates.bio = String(bio).trim().slice(0, 500);
-  if (avatarUrl !== undefined) profileUpdates.avatarUrl = String(avatarUrl).trim();
+  if (avatarUrl !== undefined) {
+    const cleanAvatar = String(avatarUrl || '').trim();
+    profileUpdates.avatarUrl = cleanAvatar ? canonicalizeAvatarUrl(cleanAvatar) : '';
+  }
   if (language !== undefined) profileUpdates.language = String(language).trim();
   if (theme !== undefined && ['light', 'dark'].includes(theme)) profileUpdates.theme = theme;
 
@@ -77,7 +126,10 @@ export const updateProfile = async (req, res) => {
     { new: true, upsert: true, runValidators: true }
   );
 
-  const auth = await UserAuth.findById(userId).select('-password -tokenVersion').lean();
+  const [auth, resolvedAvatarUrl] = await Promise.all([
+    UserAuth.findById(userId).select('-password -tokenVersion').lean(),
+    resolveUserAvatarUrl(updatedProfile?.avatarUrl || '', getS3Client()),
+  ]);
 
   res.json({
     data: {
@@ -92,7 +144,7 @@ export const updateProfile = async (req, res) => {
       countryCode: auth.countryCode || '+1',
       role: auth.role,
       bio: updatedProfile.bio || '',
-      avatarUrl: updatedProfile.avatarUrl || '',
+      avatarUrl: resolvedAvatarUrl,
       loyaltyPoints: updatedProfile.loyaltyPoints || 100,
       loyaltyTier: updatedProfile.loyaltyTier || 'Bronze',
       language: updatedProfile.language || 'en',
@@ -103,20 +155,31 @@ export const updateProfile = async (req, res) => {
 };
 
 export const getAvatarPresignedUrl = async (req, res) => {
-  const { filename, contentType } = req.body;
-  if (!filename || typeof filename !== 'string') throw httpError(400, 'Filename is required.');
-  const allowed = ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif'];
-  const resolvedType = allowed.includes(contentType) ? contentType : 'image/jpeg';
-  const cleanName = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
-  const key = `avatars/users/${req.user.userId}/${uuidv4()}_${cleanName}`;
-  const command = new PutObjectCommand({
-    Bucket: process.env.AWS_S3_BUCKET,
-    Key: key,
-    ContentType: resolvedType,
+  const s3 = getS3Client();
+  if (!s3 || !process.env.AWS_S3_BUCKET) {
+    throw httpError(503, 'Image upload storage is not configured.');
+  }
+  const { filename, contentType } = req.body || {};
+  if (!filename || typeof filename !== 'string' || !filename.trim()) {
+    throw httpError(400, 'Filename is required.');
+  }
+  const rawType = String(contentType || 'image/jpeg').trim().toLowerCase();
+  const resolvedType = rawType === 'image/jpg' ? 'image/jpeg' : rawType;
+  if (!ALLOWED_IMAGE_CONTENT_TYPES.includes(resolvedType)) {
+    throw httpError(400, 'Choose a JPEG, PNG, WebP, GIF, or AVIF image.');
+  }
+  const data = await createPublicImagePresignedUpload(s3, {
+    basePrefix: 'thumbnails/users',
+    folder: String(req.user.userId),
+    filename: filename.trim(),
+    contentType: resolvedType,
   });
-  const presignedUrl = await getSignedUrl(s3Client, command, { expiresIn: 3600 });
-  const publicUrl = `${process.env.AWS_S3_BUCKET_URL}/${key}`;
-  res.json({ data: { presignedUrl, key, publicUrl } });
+  const viewUrl = await getSignedUrl(
+    s3,
+    new GetObjectCommand({ Bucket: process.env.AWS_S3_BUCKET, Key: data.key }),
+    { expiresIn: 3600 }
+  ).catch(() => data.publicUrl);
+  res.json({ data: { ...data, viewUrl } });
 };
 
 export const changePassword = async (req, res) => {
