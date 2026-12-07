@@ -15,11 +15,11 @@ DEFAULT_AWS_REGION="us-east-2"
 DEFAULT_AWS_PROFILE="pe-dev"
 
 # ECR Repository Configuration (Edit this for your project)
-DEFAULT_ECR_REPOSITORY_URL="042196391339.dkr.ecr.us-east-2.amazonaws.com/pe-dev-music-backend"  # e.g., "123456789012.dkr.ecr.us-east-2.amazonaws.com/smarttly-backend"
+DEFAULT_ECR_REPOSITORY_URL="828573071171.dkr.ecr.us-east-2.amazonaws.com/pe-music-backend"  # e.g., "123456789012.dkr.ecr.us-east-2.amazonaws.com/smarttly-backend"
 
 # Build Configuration
 DEFAULT_DOCKER_PLATFORM="linux/amd64"  # Fixes "exec format error" for standard ECS
-DEFAULT_APP_NAME="pe-dev-music-backend"
+DEFAULT_APP_NAME="pe-music-backend"
 DEFAULT_BUILD_CONTEXT="."
 
 # =============================================================================

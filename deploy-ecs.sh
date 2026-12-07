@@ -18,13 +18,13 @@ DEFAULT_AWS_REGION="us-east-2"
 DEFAULT_AWS_PROFILE="pe-dev"
 
 # ECS Configuration (Edit these for your project)
-DEFAULT_CLUSTER_NAME="pe-dev-shared"           # e.g., "smarttly-cluster"
-DEFAULT_SERVICE_NAME="pe-dev-shared-music-backend-service"           # e.g., "smarttly-backend-service"
-DEFAULT_TASK_DEFINITION="pe-dev-shared-music-backend"        # e.g., "smarttly-backend-service"
-DEFAULT_CONTAINER_NAME="backend"         # e.g., "smarttly-backend"
+DEFAULT_CLUSTER_NAME="pe-shared"           # e.g., "smarttly-cluster"
+DEFAULT_SERVICE_NAME="pe-shared-music-backend-service"           # e.g., "smarttly-backend-service"
+DEFAULT_TASK_DEFINITION="pe-shared-music-backend"        # e.g., "smarttly-backend-service"
+DEFAULT_CONTAINER_NAME="music-backend"         # e.g., "smarttly-backend"
 
 # ECR Repository Configuration
-DEFAULT_ECR_REPOSITORY_URL="042196391339.dkr.ecr.us-east-2.amazonaws.com/pe-dev-music-backend"     # e.g., "123456789012.dkr.ecr.us-east-2.amazonaws.com/smarttly-backend"
+DEFAULT_ECR_REPOSITORY_URL="828573071171.dkr.ecr.us-east-2.amazonaws.com/pe-music-backend"     # e.g., "123456789012.dkr.ecr.us-east-2.amazonaws.com/smarttly-backend"
 
 # Deployment Configuration
 DEFAULT_TIMEOUT="900"             # 15 minutes for production deployments

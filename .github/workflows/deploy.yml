@@ -1,0 +1,74 @@
+name: Build & Deploy Admin Backend
+
+# Builds the Docker image, pushes to ECR, and rolls the ECS service.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+concurrency:
+  group: deploy-admin-backend-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-2
+  ECR_REPOSITORY_URL: 828573071171.dkr.ecr.us-east-2.amazonaws.com/pe-music-backend
+  ECS_CLUSTER: pe-shared
+  ECS_SERVICE: pe-shared-music-backend-service
+  TASK_DEF: pe-shared-music-backend
+  CONTAINER_NAME: music-backend
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Fail early if AWS secrets are missing
+        run: |
+          if [ -z "${{ secrets.AWS_ACCESS_KEY_ID }}" ] || [ -z "${{ secrets.AWS_SECRET_ACCESS_KEY }}" ]; then
+            echo "::error::GitHub secrets AWS_ACCESS_KEY_ID and/or AWS_SECRET_ACCESS_KEY are not set."
+            exit 1
+          fi
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verify AWS authentication
+        run: aws sts get-caller-identity
+
+      - name: Log in to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push image
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${IMAGE_TAG:0:7}"
+          docker build \
+            --platform linux/amd64 \
+            -t "${ECR_REPOSITORY_URL}:${SHORT_SHA}" \
+            -t "${ECR_REPOSITORY_URL}:latest" \
+            .
+          docker push "${ECR_REPOSITORY_URL}:${SHORT_SHA}"
+          docker push "${ECR_REPOSITORY_URL}:latest"
+          echo "SHORT_SHA=${SHORT_SHA}" >> "$GITHUB_ENV"
+
+      - name: Deploy to ECS
+        run: |
+          chmod +x deploy-ecs.sh
+          ./deploy-ecs.sh \
+            --cluster="${ECS_CLUSTER}" \
+            --service="${ECS_SERVICE}" \
+            --task-definition="${TASK_DEF}" \
+            --container="${CONTAINER_NAME}" \
+            --image-url="${ECR_REPOSITORY_URL}" \
+            --image-tag="${SHORT_SHA}" \
+            --rollback-on-failure \
+            --enable-circuit-breaker
