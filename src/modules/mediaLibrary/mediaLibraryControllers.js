@@ -4,9 +4,20 @@
 // const { createRequestLogger } = require('../../utils/requestLogger');
 
 import { validationResult } from 'express-validator';
+import { S3Client } from '@aws-sdk/client-s3';
 import mediaLibraryService from './mediaLibraryServices.js';
 import { successResponse, errorResponse } from '../../utils/responseTemplate.js';
 import { createRequestLogger } from '../../utils/requestLogger.js';
+import { ALLOWED_IMAGE_CONTENT_TYPES, createPublicImagePresignedUpload } from '../../utils/s3ImageUrl.js';
+
+let cachedS3Client = null;
+function getS3Client() {
+  if (cachedS3Client) return cachedS3Client;
+  const region = process.env.AWS_REGION?.trim();
+  if (!region) return null;
+  cachedS3Client = new S3Client({ region });
+  return cachedS3Client;
+}
 
 const createPlaylist = async (req, res) => {
   const log = createRequestLogger(req);
@@ -22,10 +33,10 @@ const createPlaylist = async (req, res) => {
       }, 400));
     }
 
-    const { name, description, mediaItems, thumbnailUrl } = req.body;
+    const { name, description, mediaItems, thumbnailUrl, visibility } = req.body;
     const userId = req.user.userId;
 
-    const playlist = await mediaLibraryService.createPlaylist(userId, { name, description, mediaItems, thumbnailUrl });
+    const playlist = await mediaLibraryService.createPlaylist(userId, { name, description, mediaItems, thumbnailUrl, visibility });
 
     return res.status(201).json(successResponse(playlist, 'Playlist created successfully'));
   } catch (error) {
@@ -485,7 +496,38 @@ const recordMediaShare = async (req, res) => {
   }
 };
 
+const initiatePlaylistCoverUpload = async (req, res) => {
+  const log = createRequestLogger(req);
+  try {
+    const s3 = getS3Client();
+    if (!s3 || !process.env.AWS_S3_BUCKET) {
+      return res.status(503).json(
+        errorResponse({ message: 'Image upload storage is not configured.' }, 503)
+      );
+    }
+    const filename = String(req.body.filename || 'playlist-cover.jpg').trim().slice(0, 180) || 'playlist-cover.jpg';
+    const contentType = String(req.body.contentType || 'image/jpeg').trim().toLowerCase();
+    if (!ALLOWED_IMAGE_CONTENT_TYPES.includes(contentType)) {
+      return res.status(400).json(
+        errorResponse({ message: 'Choose a JPEG, PNG, WebP, GIF, or AVIF image.' }, 400)
+      );
+    }
+    const data = await createPublicImagePresignedUpload(s3, {
+      folder: 'playlists',
+      filename,
+      contentType,
+    });
+    return res.status(200).json(successResponse(data, 'Presigned URL for playlist cover generated successfully.'));
+  } catch (error) {
+    log.error(`Error generating playlist cover upload URL: ${error.message}`);
+    return res.status(400).json(
+      errorResponse({ message: error.message || 'Failed to prepare playlist cover upload.' }, 400)
+    );
+  }
+};
+
 export default {
+  initiatePlaylistCoverUpload,
   createPlaylist,
   getUserPlaylists,
   getPlaylistById,

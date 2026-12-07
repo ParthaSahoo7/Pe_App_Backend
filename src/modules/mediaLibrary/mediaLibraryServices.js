@@ -16,6 +16,11 @@ import MediaVariant from '../../models/MediaVariant.js';
 import { createRequestLogger } from '../../utils/requestLogger.js';
 import UserProfile from '../../models/UserProfile.js';
 import UserAuth from '../../models/UserAuth.js';
+import { resolvePlaylistCoverData } from '../../domain/playlistCover.js';
+
+function withResolvedPlaylistCover(playlistDoc) {
+  return resolvePlaylistCoverData(playlistDoc);
+}
 
 const createPlaylist = async (userId, { name, description, mediaItems, thumbnailUrl, visibility }) => {
   const log = createRequestLogger({ userId });
@@ -47,7 +52,10 @@ const createPlaylist = async (userId, { name, description, mediaItems, thumbnail
 
   await playlist.save();
   log.info(`Playlist created: ${playlist._id}`);
-  return (await playlist.populate({ path: 'mediaItems', select: 'title type thumbnailUrl duration', match: { isDeleted: { $ne: true } } })).populate('createdBy', 'username email role');
+  const populated = await (
+    await playlist.populate({ path: 'mediaItems', select: 'title type thumbnailUrl duration', match: { isDeleted: { $ne: true } } })
+  ).populate('createdBy', 'username email role');
+  return withResolvedPlaylistCover(populated);
 };
 
 const getUserPlaylists = async (userId, queryParams, log) => {
@@ -89,7 +97,7 @@ const getUserPlaylists = async (userId, queryParams, log) => {
     .populate('createdBy', 'username email role')
     .sort({ createdAt: -1 }).limit(100);
 
-  return playlists;
+  return playlists.map(withResolvedPlaylistCover);
 };
 
 const getPlaylistById = async (userId, playlistId, log) => {
@@ -116,7 +124,7 @@ const getPlaylistById = async (userId, playlistId, log) => {
     throw new Error('Unauthorized or playlist not found');
   }
 
-  return playlist;
+  return withResolvedPlaylistCover(playlist);
 };
 
 const updatePlaylist = async (userId, playlistId, updateData) => {
@@ -138,7 +146,8 @@ const updatePlaylist = async (userId, playlistId, updateData) => {
     if (updateData[key] !== undefined) playlist[key] = updateData[key];
   }
   await playlist.save();
-  return playlist.populate({ path: 'mediaItems', select: 'title type thumbnailUrl duration', match: { isDeleted: { $ne: true } } });
+  const updated = await playlist.populate({ path: 'mediaItems', select: 'title type thumbnailUrl duration', match: { isDeleted: { $ne: true } } });
+  return withResolvedPlaylistCover(updated);
 };
 
 const addMediaToPlaylist = async (userId, playlistId, mediaId) => {
@@ -166,7 +175,10 @@ const addMediaToPlaylist = async (userId, playlistId, mediaId) => {
     await playlist.save();
   }
 
-  return (await playlist.populate({ path: 'mediaItems', select: 'title type thumbnailUrl duration', match: { isDeleted: { $ne: true } } })).populate('createdBy', 'username');
+  const populated = await (
+    await playlist.populate({ path: 'mediaItems', select: 'title type thumbnailUrl duration', match: { isDeleted: { $ne: true } } })
+  ).populate('createdBy', 'username email role');
+  return withResolvedPlaylistCover(populated);
 };
 
 const removeMediaFromPlaylist = async (userId, playlistId, mediaId) => {
@@ -195,7 +207,8 @@ const removeMediaFromPlaylist = async (userId, playlistId, mediaId) => {
   playlist.mediaItems.splice(index, 1);
   await playlist.save();
 
-  return playlist.populate({ path: 'mediaItems', select: 'title type thumbnailUrl duration', match: { isDeleted: { $ne: true } } });
+  const updated = await playlist.populate({ path: 'mediaItems', select: 'title type thumbnailUrl duration', match: { isDeleted: { $ne: true } } });
+  return withResolvedPlaylistCover(updated);
 };
 
 const deletePlaylist = async (userId, playlistId) => {

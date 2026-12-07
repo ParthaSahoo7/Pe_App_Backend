@@ -17,6 +17,16 @@ const router = express.Router();
 
 // Playlist Routes
 router.post(
+  '/playlists/cover-upload',
+  authorizeUser,
+  [
+    check('filename', 'Filename is required').optional().isString(),
+    check('contentType', 'Invalid image content type').optional().isString(),
+  ],
+  mediaLibraryController.initiatePlaylistCoverUpload
+);
+
+router.post(
   '/playlists',
   authorizeUser,
   [
