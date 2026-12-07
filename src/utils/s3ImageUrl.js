@@ -17,7 +17,7 @@ export const ALLOWED_IMAGE_CONTENT_TYPES = [
  */
 export async function createPublicImagePresignedUpload(
   s3Client,
-  { folder = 'uploads', filename, contentType }
+  { folder = 'uploads', filename, contentType, basePrefix = 'thumbnails/admin' }
 ) {
   const resolvedType = ALLOWED_IMAGE_CONTENT_TYPES.includes(contentType)
     ? contentType
@@ -26,7 +26,10 @@ export async function createPublicImagePresignedUpload(
   const cleanFolder = String(folder || 'uploads')
     .replace(/[^a-zA-Z0-9/_-]/g, '')
     .replace(/^\/+|\/+$/g, '') || 'uploads';
-  const key = `thumbnails/admin/${cleanFolder}/${uuidv4()}/${cleanName}`;
+  const cleanPrefix = String(basePrefix || 'thumbnails/admin')
+    .replace(/[^a-zA-Z0-9/_-]/g, '')
+    .replace(/^\/+|\/+$/g, '') || 'thumbnails/admin';
+  const key = `${cleanPrefix}/${cleanFolder}/${uuidv4()}/${cleanName}`;
 
   const command = new PutObjectCommand({
     Bucket: process.env.AWS_S3_BUCKET,

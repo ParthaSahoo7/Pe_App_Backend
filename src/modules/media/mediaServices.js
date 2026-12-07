@@ -142,7 +142,7 @@ const getPresignedUrls = async (userId, uploadId, key, partNumbers) => {
   return urls;
 };
 
-const completeUpload = async (userId, { uploadId, key, title, description, type, genres, tags, parts, thumbnailKey, thumbnailUrl, visibility, isPremium, downloadEnabled, artistId, name, lyricsText, lyricsLanguage, albumId, discNumber, trackNumber }) => {
+const completeUpload = async (userId, { uploadId, key, title, description, type, genres, tags, parts, thumbnailKey, thumbnailUrl, visibility, isPremium, downloadEnabled, artistId, name, lyricsText, lyricsLanguage, language, ageRating, releaseYear, releaseDate, albumId, discNumber, trackNumber }) => {
   const log = createRequestLogger({ userId });
   log.info(`Completing multipart upload for key: ${key}`);
 
@@ -218,6 +218,24 @@ const completeUpload = async (userId, { uploadId, key, title, description, type,
     ? (targetAlbum.tracks || []).reduce((max, t) => Math.max(max, Number(t.trackNumber) || 0), 0) + 1
     : 1;
   const parsedTrack = Math.max(1, parseInt(trackNumber, 10) || nextAlbumTrack);
+  let resolvedReleaseDate;
+  if (releaseDate) {
+    const dt = new Date(releaseDate);
+    if (!Number.isNaN(dt.getTime())) resolvedReleaseDate = dt;
+  } else if (releaseYear !== undefined && releaseYear !== '') {
+    const yr = Number(releaseYear);
+    if (Number.isInteger(yr) && yr >= 1900 && yr <= 2100) {
+      resolvedReleaseDate = new Date(Date.UTC(yr, 0, 1));
+    }
+  }
+  const normalizedGenres = (Array.isArray(genres) ? genres : (typeof genres === 'string' ? genres.split(',') : []))
+    .map((g) => (typeof g === 'string' ? g.trim() : ''))
+    .filter(Boolean)
+    .slice(0, 20);
+  const normalizedTags = (Array.isArray(tags) ? tags : (typeof tags === 'string' ? tags.split(',') : []))
+    .map((t) => (typeof t === 'string' ? t.trim() : ''))
+    .filter(Boolean)
+    .slice(0, 20);
 
   const media = new Media({
     uploadedBy: userId,
@@ -230,8 +248,11 @@ const completeUpload = async (userId, { uploadId, key, title, description, type,
     title,
     description,
     type,
-    genres: Array.isArray(genres) ? genres : (typeof genres === 'string' ? genres.split(',') : []),
-    tags: Array.isArray(tags) ? tags : (typeof tags === 'string' ? tags.split(',') : []),
+    genres: normalizedGenres,
+    tags: normalizedTags,
+    ...(typeof language === 'string' && language.trim() ? { language: language.trim().slice(0, 100) } : {}),
+    ...(typeof ageRating === 'string' && ageRating.trim() ? { ageRating: ageRating.trim().slice(0, 20) } : {}),
+    ...(resolvedReleaseDate ? { releaseDate: resolvedReleaseDate } : {}),
     thumbnailUrl: finalThumbnailUrl || '',
     visibility: targetAlbum && uploaderType !== 'admin' ? 'private' : selectedVisibility,
     isPremium: isPrem,

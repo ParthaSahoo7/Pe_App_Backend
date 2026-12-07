@@ -13,8 +13,30 @@ import {parseLyrics} from '../../domain/lyrics.js';
 import Album from '../../models/Album.js';
 import {recalculateAlbumMetrics} from '../album/albumServices.js';
 import studioAlbumRoutes from '../album/studioAlbumRoutes.js';
+import studioAnalyticsRoutes from './studioAnalyticsRoutes.js';
+import {
+  ALLOWED_IMAGE_CONTENT_TYPES,
+  createPublicImagePresignedUpload,
+  resolveAccessibleImageUrl,
+} from '../../utils/s3ImageUrl.js';
+import {
+  normalizeGenresList,
+  normalizeHttpsUrlField,
+  normalizeSocialLinks,
+  normalizeTourDates,
+} from '../../domain/studioProfile.js';
 const router=express.Router();router.use(authorizeUser);
 router.use('/albums', studioAlbumRoutes);
+router.use('/analytics', studioAnalyticsRoutes);
+let cachedS3Client = null;
+function getS3Client() {
+  if (cachedS3Client) return cachedS3Client;
+  const region = process.env.AWS_REGION?.trim();
+  if (!region) return null;
+  cachedS3Client = new S3Client({ region });
+  return cachedS3Client;
+}
+const normalizeImageUrl = normalizeHttpsUrlField;
 const action=fn=>(req,res,next)=>Promise.resolve(fn(req,res)).catch(next);
 const id=value=>{if(typeof value!=='string'||!mongoose.isValidObjectId(value))throw httpError(400,'Invalid ID.');return value;};
 const text=(value,name,max,required=false)=>{if(typeof value!=='string'||value.length>max||(required&&!value.trim()))throw httpError(400,`Enter a valid ${name}.`);return value.trim();};
@@ -46,7 +68,75 @@ async function transaction(req, actionName, target, fn) {
     throw error;
   });
 }
-router.get('/me',action(async(req,res)=>res.json({data:{role:req.user.role,application:await Application.findOne({userId:req.user.userId}).lean(),artist:await Artist.findOne({ownerId:req.user.userId}).select('name bio isActive profilePicture genres socialLinks').lean()}})));
+router.get('/me',action(async(req,res)=>{
+ const [application, artistDoc] = await Promise.all([
+   Application.findOne({userId:req.user.userId}).lean(),
+   Artist.findOne({ownerId:req.user.userId}).select('name bio isActive profilePicture genres socialLinks tourDates createdAt').lean(),
+ ]);
+ const artist = artistDoc
+   ? {
+       ...artistDoc,
+       profilePicture: await resolveAccessibleImageUrl(artistDoc.profilePicture || '', getS3Client()),
+     }
+   : null;
+ res.json({data:{role:req.user.role,application,artist}});
+}));
+router.post('/profile/avatar-upload',action(async(req,res)=>{
+ const s3=getS3Client();
+ if(!s3||!process.env.AWS_S3_BUCKET)throw httpError(503,'Image upload storage is not configured.');
+ const filename=text(req.body.filename||'artist-avatar.jpg','filename',180,true);
+ const contentType=String(req.body.contentType||'image/jpeg').trim().toLowerCase();
+ if(!ALLOWED_IMAGE_CONTENT_TYPES.includes(contentType))throw httpError(400,'Choose a JPEG, PNG, WebP, GIF, or AVIF image.');
+ const data=await createPublicImagePresignedUpload(s3,{
+   basePrefix:'thumbnails/artists',
+   folder:String(req.user.userId),
+   filename,
+   contentType,
+ });
+ res.json({data});
+}));
+router.patch('/profile',action(async(req,res)=>{
+ await creator(req);
+ const targetArtist = req.user.role==='admin' && req.body.artistId
+   ? await Artist.findById(id(req.body.artistId))
+   : await Artist.findOne({ownerId:req.user.userId});
+ if(!targetArtist)throw httpError(404,'Artist profile not found.');
+
+ const nextName = req.body.stageName !== undefined || req.body.name !== undefined
+   ? text(req.body.stageName ?? req.body.name, 'artist name', 100, true)
+   : targetArtist.name;
+ const nextBio = req.body.bio !== undefined ? text(req.body.bio, 'biography', 5000) : (targetArtist.bio || '');
+ const nextPic = req.body.profilePicture !== undefined
+   ? normalizeImageUrl(req.body.profilePicture, 'profile picture URL')
+   : (targetArtist.profilePicture || '');
+ const nextGenres = req.body.genres !== undefined ? normalizeGenresList(req.body.genres) : (targetArtist.genres || []);
+ const nextSocials = req.body.socialLinks !== undefined ? normalizeSocialLinks(req.body.socialLinks) : undefined;
+ const nextTourDates = req.body.tourDates !== undefined ? normalizeTourDates(req.body.tourDates) : undefined;
+
+ const updated = await transaction(req,'artist.profile.update',targetArtist._id,async session=>{
+   const doc = await Artist.findById(targetArtist._id).session(session);
+   if(!doc)throw httpError(404,'Artist profile not found.');
+   const previousName = doc.name;
+   doc.name = nextName;
+   doc.bio = nextBio;
+   doc.profilePicture = nextPic;
+   doc.genres = nextGenres;
+   if(nextSocials !== undefined) doc.socialLinks = nextSocials;
+   if(nextTourDates !== undefined) doc.tourDates = nextTourDates;
+   await doc.save({session});
+
+   if(nextName && nextName !== previousName){
+     await Promise.all([
+       Album.updateMany({artist:doc._id},{$set:{artistName:nextName}},{session}),
+       Media.updateMany({artist:doc._id},{$set:{artistName:nextName}},{session}),
+     ]);
+   }
+   return doc.toObject();
+ });
+
+ const resolvedPic = await resolveAccessibleImageUrl(updated.profilePicture || '', getS3Client());
+ res.json({data:{...updated,profilePicture:resolvedPic}});
+}));
 router.put('/application',action(async(req,res)=>{
  if(req.user.role==='admin')throw httpError(400,'Administrators do not need to apply.');
  const stageName=text(req.body.stageName,'artist name',100,true),bio=text(req.body.bio,'biography',5000,true),portfolioUrl=text(req.body.portfolioUrl||'','portfolio URL',2000);
@@ -71,18 +161,72 @@ router.put('/application',action(async(req,res)=>{
   else await Application.create([{userId:req.user.userId,...appData}],{session});
  });res.json({data:{submitted:true}});
 }));
-router.get('/content',action(async(req,res)=>{await creator(req);res.json({data:await Media.find({uploadedBy:req.user.userId}).select(safeFields).sort({updatedAt:-1,_id:-1}).skip((page(req)-1)*30).limit(30).lean()});}));
-router.get('/content/:id',action(async(req,res)=>{await creator(req);const item=await Media.findOne({_id:id(req.params.id),uploadedBy:req.user.userId}).select(safeFields).lean();if(!item)throw httpError(404,'Content not found.');res.json({data:item});}));
+router.post('/content/thumbnail-upload',action(async(req,res)=>{
+ await creator(req);
+ const s3=getS3Client();
+ if(!s3||!process.env.AWS_S3_BUCKET)throw httpError(503,'Image upload storage is not configured.');
+ const filename=text(req.body.filename||'artwork.jpg','filename',180,true);
+ const contentType=String(req.body.contentType||'image/jpeg').trim().toLowerCase();
+ if(!ALLOWED_IMAGE_CONTENT_TYPES.includes(contentType))throw httpError(400,'Choose a JPEG, PNG, WebP, GIF, or AVIF image.');
+ const data=await createPublicImagePresignedUpload(s3,{
+   basePrefix:'thumbnails/studio',
+   folder:String(req.user.userId),
+   filename,
+   contentType,
+ });
+ res.json({data});
+}));
+router.get('/content',action(async(req,res)=>{await creator(req);res.json({data:await Media.find({uploadedBy:req.user.userId,isDeleted:{$ne:true}}).select(safeFields).sort({updatedAt:-1,_id:-1}).skip((page(req)-1)*30).limit(30).lean()});}));
+router.get('/content/:id',action(async(req,res)=>{await creator(req);const item=await Media.findOne({_id:id(req.params.id),uploadedBy:req.user.userId,isDeleted:{$ne:true}}).select(safeFields).lean();if(!item)throw httpError(404,'Content not found.');res.json({data:item});}));
 router.patch('/content/:id',action(async(req,res)=>{
  await creator(req);const mediaId=id(req.params.id);const patch={};
- for(const [key,max] of [['title',200],['description',10000],['language',100],['thumbnailUrl',2000]])if(req.body[key]!==undefined)patch[key]=text(req.body[key],key,max,key==='title');
+ for(const [key,max] of [['title',200],['description',10000],['language',100],['thumbnailUrl',2000],['ageRating',20]])if(req.body[key]!==undefined)patch[key]=text(req.body[key],key,max,key==='title');
  if(patch.thumbnailUrl){try{if(new URL(patch.thumbnailUrl).protocol!=='https:')throw Error();}catch{throw httpError(400,'Use an HTTPS artwork URL.');}}
+ if(req.body.genres!==undefined)patch.genres=normalizeGenresList(req.body.genres);
+ if(req.body.releaseDate!==undefined){
+   if(!req.body.releaseDate)patch.releaseDate=null;
+   else{
+     const dt=new Date(req.body.releaseDate);
+     if(Number.isNaN(dt.getTime()))throw httpError(400,'Enter a valid release date.');
+     patch.releaseDate=dt;
+   }
+ }else if(req.body.releaseYear!==undefined){
+   if(req.body.releaseYear===''||req.body.releaseYear===null)patch.releaseDate=null;
+   else{
+     const yr=Number(req.body.releaseYear);
+     if(!Number.isInteger(yr)||yr<1900||yr>2100)throw httpError(400,'Enter a valid 4-digit release year.');
+     patch.releaseDate=new Date(Date.UTC(yr,0,1));
+   }
+ }
  if(req.body.lyricsText!==undefined){try{patch.lyrics=parseLyrics(req.body.lyricsText);}catch(e){throw httpError(400,e.message);}}
  const item=await transaction(req,'content.draft.edit',mediaId,async session=>{
-  const doc=await Media.findOne({_id:mediaId,uploadedBy:req.user.userId}).session(session);if(!doc)throw httpError(404,'Content not found.');
+  const doc=await Media.findOne({_id:mediaId,uploadedBy:req.user.userId,isDeleted:{$ne:true}}).session(session);if(!doc)throw httpError(404,'Content not found.');
   if(doc.reviewStatus==='pending')throw httpError(409,'Withdraw the submission before editing.');
   Object.assign(doc,patch,{reviewStatus:'draft',isPublished:false,visibility:'private',reviewRevision:(doc.reviewRevision||0)+1});await doc.save({session});return {saved:true};
  });res.json({data:item});
+}));
+router.delete('/content/:id',action(async(req,res)=>{
+ await creator(req);const mediaId=id(req.params.id);
+ await transaction(req,'content.draft.delete',mediaId,async session=>{
+  const filter={_id:mediaId,isDeleted:{$ne:true},...(req.user.role==='admin'?{}:{uploadedBy:req.user.userId})};
+  const doc=await Media.findOne(filter).session(session);if(!doc)throw httpError(404,'Content not found.');
+  if(req.user.role!=='admin'&&doc.reviewStatus==='pending')throw httpError(409,'Withdraw the submission before deleting.');
+  if(req.user.role!=='admin'&&doc.reviewStatus==='approved'&&doc.isPublished)throw httpError(409,'Live approved releases cannot be deleted directly.');
+  const parentAlbumId=doc.albumId;
+  doc.isDeleted=true;doc.deletedAt=new Date();doc.isActive=false;doc.isPublished=false;doc.visibility='private';
+  doc.albumId=undefined;doc.albumTitle=undefined;
+  await doc.save({session});
+  if(parentAlbumId){
+   const albumDoc=await Album.findById(parentAlbumId).session(session);
+   if(albumDoc){
+    albumDoc.tracks=(albumDoc.tracks||[]).filter(t=>String(t.mediaId)!==String(doc._id)).map((t,idx)=>({mediaId:t.mediaId,discNumber:t.discNumber||1,trackNumber:idx+1}));
+    await recalculateAlbumMetrics(albumDoc,session);
+    await albumDoc.save({session});
+   }
+  }
+  return {title:doc.title};
+ });
+ res.json({data:{deleted:true}});
 }));
 router.post('/content/:id/submit',action(async(req,res)=>{
  await creator(req);const mediaId=id(req.params.id);
