@@ -1,13 +1,16 @@
 name: Build & Deploy Admin Backend
 
 # Builds the Docker image, pushes to ECR, and rolls the ECS service.
+# Triggers only when a pull request is MERGED into main (not on direct pushes),
+# plus manual run via the Actions tab.
 on:
-  push:
+  pull_request:
+    types: [closed]
     branches: [main]
   workflow_dispatch: {}
 
 concurrency:
-  group: deploy-admin-backend-${{ github.ref }}
+  group: deploy-admin-backend-main
   cancel-in-progress: false
 
 env:
@@ -20,10 +23,15 @@ env:
 
 jobs:
   build-and-deploy:
+    # Run only on a real merge into main, or a manual dispatch.
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # On a merged PR, build the actual merge commit on main.
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.ref }}
 
       - name: Fail early if AWS secrets are missing
         run: |
@@ -47,7 +55,7 @@ jobs:
 
       - name: Build and push image
         env:
-          IMAGE_TAG: ${{ github.sha }}
+          IMAGE_TAG: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
         run: |
           set -euo pipefail
           SHORT_SHA="${IMAGE_TAG:0:7}"
