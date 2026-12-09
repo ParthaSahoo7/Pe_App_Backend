@@ -149,7 +149,9 @@ export function buildAssetLinksPayload({
 }
 
 export function buildAppleAppSiteAssociationPayload({
-  bundleId = process.env.IOS_BUNDLE_IDENTIFIER || 'com.peententainment.musicapp',
+  bundleId = process.env.IOS_BUNDLE_IDENTIFIER ||
+    process.env.APPLE_BUNDLE_ID ||
+    'com.peentertainment.musicapp',
   teamId = process.env.APPLE_TEAM_ID || '',
 } = {}) {
   const appId = teamId ? `${teamId}.${bundleId}` : bundleId;
