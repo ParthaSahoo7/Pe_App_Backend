@@ -16,6 +16,7 @@ import {
   resolvePlanAmount,
 } from '../../domain/subscriptionHelpers.js';
 import { httpError } from '../../utils/security.js';
+import { sendSubscriptionLifecycleEmail } from '../../utils/emailServices.js';
 
 function apple() {
  const required = ['APPLE_PRIVATE_KEY_PATH', 'APPLE_KEY_ID', 'APPLE_ISSUER_ID', 'APPLE_BUNDLE_ID', 'APPLE_ROOT_CA_PATHS'];
@@ -175,6 +176,19 @@ export async function verifyPurchase(userId, { provider, transactionId, purchase
     link: '/(tabs)/profile/subscriptionManagement',
     metadata: { eventType, planName: plan.name, billingCycle },
    }).catch(() => {});
+
+   const subscriber = await User.findById(userId).select('email username firstName').lean().catch(() => null);
+   if (subscriber?.email) {
+    void sendSubscriptionLifecycleEmail(subscriber.email, {
+     userName: subscriber.firstName || subscriber.username || 'Listener',
+     planName: plan.name,
+     eventType,
+     billingCycle,
+     source: provider,
+     expiresAt: verified.endDate,
+     note: messages[eventType],
+    });
+   }
   }
  }
  if (provider === 'google' && verified.acknowledge && ['active','grace'].includes(verified.status)) {

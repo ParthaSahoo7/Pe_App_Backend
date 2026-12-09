@@ -2,9 +2,56 @@ import mongoose from 'mongoose';
 import { getStripe } from '../../config/stripe.js';
 import Payment from '../../models/Payment.js';
 import Order from '../../models/Order.js';
+import UserAuth from '../../models/UserAuth.js';
 import WebhookEvent from '../../models/WebhookEvent.js';
 import { releaseInventory } from '../store/storeServices.js';
 import { httpError } from '../../utils/security.js';
+import {
+  sendOrderConfirmationEmail,
+  sendOrderRefundEmail,
+} from '../../utils/emailServices.js';
+
+async function notifyOrderConfirmedEmail(orderDoc) {
+  if (!orderDoc?.user) return;
+  try {
+    const customer = await UserAuth.findById(orderDoc.user).select('email username firstName').lean();
+    if (!customer?.email) return;
+    await sendOrderConfirmationEmail(customer.email, {
+      customerName: customer.firstName || customer.username || 'Listener',
+      orderId: String(orderDoc._id),
+      items: orderDoc.items || [],
+      subtotalCents: orderDoc.subtotalCents,
+      shippingCents: orderDoc.shippingCents,
+      taxCents: orderDoc.taxCents,
+      discountCents: orderDoc.discountCents,
+      totalAmount: orderDoc.totalAmount,
+      currency: orderDoc.currency || 'usd',
+      shippingAddress: orderDoc.addressSnapshot,
+      placedAt: orderDoc.paidAt || orderDoc.createdAt || new Date(),
+    });
+  } catch (err) {
+    console.warn('[paymentServices] Order confirmation email failed:', err?.message || err);
+  }
+}
+
+async function notifyOrderRefundedEmail(orderDoc, { amountCents, reason } = {}) {
+  if (!orderDoc?.user) return;
+  try {
+    const customer = await UserAuth.findById(orderDoc.user).select('email username firstName').lean();
+    if (!customer?.email) return;
+    await sendOrderRefundEmail(customer.email, {
+      customerName: customer.firstName || customer.username || 'Listener',
+      orderId: String(orderDoc._id),
+      refundAmountCents: amountCents,
+      refundAmountDollars: orderDoc.totalAmount,
+      currency: orderDoc.currency || 'usd',
+      reason: reason || orderDoc.refundReason || 'Full refund confirmed',
+      refundedAt: orderDoc.refundedAt || new Date(),
+    });
+  } catch (err) {
+    console.warn('[paymentServices] Order refund email failed:', err?.message || err);
+  }
+}
 
 const initiateSubscriptionPayment = async () => {
   throw httpError(410, 'Use Apple or Google subscriptions.', 'NATIVE_BILLING_REQUIRED');
@@ -54,7 +101,7 @@ async function markPaymentAndOrderPaid(payment, session) {
     },
     { session, new: true }
   );
-  return updated || order;
+  return { order: updated || order, transitionedToPaid: Boolean(updated) };
 }
 
 const createPayment = async ({ userId, orderId }) => {
@@ -120,6 +167,7 @@ const confirmMerchandisePayment = async (userId, orderId) => {
 
   const session = await mongoose.startSession();
   let updatedOrder = order;
+  let justPaid = false;
   try {
     await session.withTransaction(async () => {
       let payment = await Payment.findOne({ stripePaymentIntentId: intent.id }).session(session);
@@ -141,11 +189,16 @@ const confirmMerchandisePayment = async (userId, orderId) => {
         );
       }
       if (payment.refundStatus !== 'succeeded') {
-        updatedOrder = await markPaymentAndOrderPaid(payment, session);
+        const res = await markPaymentAndOrderPaid(payment, session);
+        updatedOrder = res.order;
+        justPaid = res.transitionedToPaid;
       }
     });
   } finally {
     await session.endSession();
+  }
+  if (justPaid) {
+    void notifyOrderConfirmedEmail(updatedOrder);
   }
   return updatedOrder;
 };
@@ -162,8 +215,14 @@ const handleWebhook = async (payload, signature) => {
     return { duplicate: true };
   }
   const session = await mongoose.startSession();
+  let paidOrderToEmail = null;
+  let refundedOrderToEmail = null;
+  let refundCentsToEmail = null;
   try {
     await session.withTransaction(async () => {
+      paidOrderToEmail = null;
+      refundedOrderToEmail = null;
+      refundCentsToEmail = null;
       if (await WebhookEvent.exists({ provider: 'stripe', eventId: event.id }).session(session)) {
         return;
       }
@@ -186,7 +245,10 @@ const handleWebhook = async (payload, signature) => {
             throw httpError(409, 'Payment amount mismatch.');
           }
           if (payment.refundStatus !== 'succeeded') {
-            await markPaymentAndOrderPaid(payment, session);
+            const res = await markPaymentAndOrderPaid(payment, session);
+            if (res.transitionedToPaid) {
+              paidOrderToEmail = res.order;
+            }
           }
         } else if (event.type === 'payment_intent.canceled') {
           if (payment.status !== 'succeeded') {
@@ -230,8 +292,8 @@ const handleWebhook = async (payload, signature) => {
           payment.refundStatus = 'succeeded';
           await payment.save({ session });
           await releaseInventory(payment.orderId, 'refunded', session);
-          await Order.updateOne(
-            { _id: payment.orderId },
+          const refundedOrder = await Order.findOneAndUpdate(
+            { _id: payment.orderId, status: { $ne: 'refunded' } },
             {
               $set: { status: 'refunded', refundedAt: new Date() },
               $push: {
@@ -244,8 +306,12 @@ const handleWebhook = async (payload, signature) => {
                 },
               },
             },
-            { session }
+            { session, new: true }
           );
+          if (refundedOrder) {
+            refundedOrderToEmail = refundedOrder;
+            refundCentsToEmail = object.amount_refunded;
+          }
         }
       }
       await WebhookEvent.create([{ provider: 'stripe', eventId: event.id }], { session });
@@ -254,6 +320,12 @@ const handleWebhook = async (payload, signature) => {
     if (error.code !== 11000) throw error;
   } finally {
     await session.endSession();
+  }
+  if (paidOrderToEmail) {
+    void notifyOrderConfirmedEmail(paidOrderToEmail);
+  }
+  if (refundedOrderToEmail) {
+    void notifyOrderRefundedEmail(refundedOrderToEmail, { amountCents: refundCentsToEmail });
   }
   return { processed: true };
 };

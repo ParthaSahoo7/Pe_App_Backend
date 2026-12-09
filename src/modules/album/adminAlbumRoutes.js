@@ -4,8 +4,10 @@ import authorizeUser, { requireRole } from '../../middlewares/authorizeUser.js';
 import Album from '../../models/Album.js';
 import Artist from '../../models/Artist.js';
 import Media from '../../models/Media.js';
+import User from '../../models/UserAuth.js';
 import Audit from '../../models/AuditEvent.js';
 import { httpError } from '../../utils/security.js';
+import { sendCreatorReleaseModerationEmail } from '../../utils/emailServices.js';
 import {
   hydrateAlbumListMetrics,
   recalculateAlbumMetrics,
@@ -116,6 +118,7 @@ router.post(
     );
 
     const session = await mongoose.startSession();
+    let reviewedAlbumMeta = null;
     try {
       await session.withTransaction(async () => {
         const doc = await Album.findOne({
@@ -207,9 +210,38 @@ router.post(
           ],
           { session }
         );
+
+        reviewedAlbumMeta = {
+          uploadedBy: doc.uploadedBy,
+          artistId: doc.artist,
+          title: doc.title,
+          albumType: doc.albumType || 'album',
+          reviewedAt: doc.reviewedAt,
+        };
       });
     } finally {
       await session.endSession();
+    }
+
+    if (reviewedAlbumMeta?.uploadedBy) {
+      const [creatorUser, artistDoc] = await Promise.all([
+        User.findById(reviewedAlbumMeta.uploadedBy).select('email username firstName').lean().catch(() => null),
+        reviewedAlbumMeta.artistId
+          ? Artist.findById(reviewedAlbumMeta.artistId).select('name').lean().catch(() => null)
+          : null,
+      ]);
+      if (creatorUser?.email) {
+        void sendCreatorReleaseModerationEmail(creatorUser.email, {
+          creatorName: creatorUser.firstName || creatorUser.username || artistDoc?.name || 'Creator',
+          artistName: artistDoc?.name || creatorUser.username || 'Artist',
+          releaseTitle: reviewedAlbumMeta.title || 'Album Release',
+          releaseKind: 'album',
+          releaseSubtype: reviewedAlbumMeta.albumType,
+          decision,
+          reviewNote: note,
+          reviewedAt: reviewedAlbumMeta.reviewedAt,
+        });
+      }
     }
 
     res.json({ data: { reviewed: true } });

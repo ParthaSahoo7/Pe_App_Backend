@@ -1,6 +1,8 @@
 import Application from '../../models/ArtistApplication.js';
 import Product from '../../models/Products.js';
 import User from '../../models/UserAuth.js';
+import UserProfile from '../../models/UserProfile.js';
+import Playlist from '../../models/Playlist.js';
 import ReleaseArtist from '../../models/Artist.js';
 import UserFollowArtist from '../../models/UserFollowArtist.js';
 import Device from '../../models/PushDevice.js';
@@ -30,8 +32,21 @@ import Media from '../../models/Media.js';
 import ProductReview from '../../models/ProductReview.js';
 import Session from '../../models/Session.js';
 import transporter from '../../utils/emailTransporter.js';
+import {
+  getSenderAddress,
+  renderDiagnosticTestEmail,
+  sendOrderFulfillmentEmail,
+  sendOrderRefundEmail,
+  sendSubscriptionLifecycleEmail,
+} from '../../utils/emailServices.js';
+import { buildAdminEmailRegistry, getEmailScenarioById } from './emailRegistry.js';
 import { recalculateProductRating } from '../store/storeServices.js';
 import { escapeRegex, sanitizeCsvCell } from './analyticsHelpers.js';
+import {
+  buildAdminUsersFilter,
+  resolveUsersSort,
+  formatUsersDirectoryCsv,
+} from './userDirectoryHelpers.js';
 import {
   ALLOWED_ADMIN_PERMISSIONS,
   formatOrdersCsv,
@@ -64,6 +79,8 @@ import UserSubscription from '../../models/UserSubscription.js';
 import SubscriptionTransaction from '../../models/SubscriptionTransaction.js';
 import { classifyPlanTransition } from '../../domain/subscriptionHelpers.js';
 import Audit from '../../models/AuditEvent.js';
+import ServerLog from '../../models/ServerLog.js';
+import { mongoLogTransport } from '../../config/logger.js';
 import HeroBanner from '../../models/HeroBanner.js';
 import RadioStation from '../../models/RadioStation.js';
 import { DEFAULT_RADIO_STATIONS, sanitizeStreamUrl } from '../../domain/radioCatalog.js';
@@ -667,6 +684,18 @@ router.post('/subscriptions/grant', action(async (req, res) => {
     metadata: { planName: plan.name, billingCycle: cycle },
   }).catch(() => {});
 
+  if (targetUser.email) {
+    void sendSubscriptionLifecycleEmail(targetUser.email, {
+      userName: targetUser.firstName || targetUser.username || 'Listener',
+      planName: plan.name,
+      eventType: transition === 'upgraded' || transition === 'downgraded' ? transition : 'granted',
+      billingCycle: cycle,
+      source: 'admin_grant',
+      expiresAt: endDate,
+      note: cleanNote || `Granted ${plan.name} access for ${days} days.`,
+    });
+  }
+
   res.status(201).json({ data: created, message: `Granted ${plan.name} membership to ${targetUser.email}.` });
 }));
 
@@ -758,6 +787,25 @@ router.patch('/subscriptions/:id/status', action(async (req, res) => {
       type: 'subscription',
       link: '/(tabs)/profile/subscriptionManagement',
     }).catch(() => {});
+  }
+
+  if (updated?.userId?.email) {
+    void sendSubscriptionLifecycleEmail(updated.userId.email, {
+      userName: updated.userId.firstName || updated.userId.username || 'Listener',
+      planName: updated.subscriptionId?.name || existing.subscriptionId?.name || 'Membership',
+      eventType:
+        subAction === 'extend' ? 'resumed' : subAction === 'cancel' ? 'cancelled' : 'revoked',
+      billingCycle: updated.billingCycle || existing.billingCycle || 'monthly',
+      source: updated.provider || existing.provider || 'admin_grant',
+      expiresAt: updated.endDate || patch.endDate || existing.endDate,
+      note:
+        cleanNote ||
+        (subAction === 'extend'
+          ? `Your membership access was extended by ${days} days.`
+          : subAction === 'cancel'
+            ? 'Auto-renewal has been cancelled.'
+            : 'Membership access has been revoked by an administrator.'),
+    });
   }
 
   res.json({ data: updated, message: `Subscription ${subAction} completed.` });
@@ -1675,6 +1723,19 @@ router.patch('/orders/:id', action(async (req, res) => {
     }
   );
 
+  if (['processing', 'shipped', 'out_for_delivery', 'delivered'].includes(order?.status) && order?.user?.email) {
+    void sendOrderFulfillmentEmail(order.user.email, {
+      customerName: order.user.firstName || order.user.username || 'Listener',
+      orderId: String(order._id),
+      status: order.status,
+      carrier: order.carrier || '',
+      trackingNumber: order.trackingNumber || '',
+      trackingUrl: order.trackingUrl || '',
+      estimatedDeliveryAt: order.estimatedDeliveryAt,
+      note: typeof statusNote === 'string' ? statusNote.trim() : '',
+    });
+  }
+
   res.json({ data: order });
 }));
 
@@ -1812,6 +1873,19 @@ router.post('/orders/:id/dispatch-courier', action(async (req, res) => {
     }
   );
 
+  if (order?.user?.email) {
+    void sendOrderFulfillmentEmail(order.user.email, {
+      customerName: order.user.firstName || order.user.username || 'Listener',
+      orderId: String(order._id),
+      status: 'shipped',
+      carrier: order.carrier || '',
+      trackingNumber: order.trackingNumber || '',
+      trackingUrl: order.trackingUrl || '',
+      estimatedDeliveryAt: order.estimatedDeliveryAt,
+      note: typeof note === 'string' ? note.trim() : '',
+    });
+  }
+
   res.json({ data: order });
 }));
 
@@ -1858,6 +1932,21 @@ router.post('/orders/:id/refund', action(async (req, res) => {
     }
     return item;
   });
+
+  if (existing.user) {
+    const refundCustomer = await User.findById(existing.user).select('email username firstName').lean().catch(() => null);
+    if (refundCustomer?.email) {
+      void sendOrderRefundEmail(refundCustomer.email, {
+        customerName: refundCustomer.firstName || refundCustomer.username || 'Listener',
+        orderId: String(order?._id || orderId),
+        refundAmountCents: refundData?.amount,
+        refundAmountDollars: order?.totalAmount ?? existing.totalAmount,
+        currency: order?.currency || existing.currency || 'usd',
+        reason: order?.refundReason || req.body.reason || 'Admin processed refund',
+        refundedAt: new Date(),
+      });
+    }
+  }
 
   res.json({ data: order, refund: refundData });
 }));
@@ -1944,13 +2033,363 @@ router.get('/users',action(async(req,res)=>{
  const users=await User.find({isDeleted:{$ne:true}}).select('username email role adminPermissions isEmailVerified isBan isDeactivated createdAt updatedAt').sort({createdAt:-1}).limit(150).lean();
  res.json({data:users});
 }));
-router.patch('/users/:id',action(async(req,res)=>{
- const userId=id(req.params.id),patch=pick(req.body,['role','isBan','isDeactivated']);
- const item=await audited(req,'user.update',userId,Object.keys(patch),async session=>{
-  const user=await User.findByIdAndUpdate(userId,{$set:patch},{new:true,session}).select('username email role isEmailVerified isBan isDeactivated');
-  if(!user)throw httpError(404,'User not found.');
-  return user;
- });res.json({data:item});
+
+async function enrichAdminUsersList(users = []) {
+  if (!users.length) return [];
+  const userIds = users.map((u) => u._id);
+
+  const [profiles, activeSubs, orderStats, artistLinks] = await Promise.all([
+    UserProfile.find({ userId: { $in: userIds } })
+      .select('userId avatarUrl status bio language')
+      .lean(),
+    UserSubscription.find({
+      userId: { $in: userIds },
+      status: { $in: ['active', 'grace'] },
+    })
+      .populate('subscriptionId', 'name planLevel')
+      .sort({ createdAt: -1 })
+      .lean(),
+    Order.aggregate([
+      {
+        $match: {
+          user: { $in: userIds },
+          status: { $nin: ['pending', 'cancelled', 'failed'] },
+        },
+      },
+      {
+        $group: {
+          _id: '$user',
+          orderCount: { $sum: 1 },
+          totalSpent: { $sum: { $ifNull: ['$totalAmount', 0] } },
+          lastOrderAt: { $max: '$createdAt' },
+        },
+      },
+    ]),
+    ReleaseArtist.find({ ownerId: { $in: userIds } })
+      .select('ownerId name isActive')
+      .lean(),
+  ]);
+
+  const profileMap = new Map(profiles.map((p) => [String(p.userId), p]));
+  const subMap = new Map();
+  for (const s of activeSubs) {
+    const key = String(s.userId);
+    if (!subMap.has(key)) {
+      subMap.set(key, {
+        _id: s._id,
+        status: s.status,
+        planName: s.subscriptionId?.name || 'Member',
+        planLevel: s.subscriptionId?.planLevel ?? 1,
+        billingCycle: s.billingCycle || 'monthly',
+        endDate: s.endDate,
+      });
+    }
+  }
+  const orderMap = new Map(orderStats.map((o) => [String(o._id), o]));
+  const artistMap = new Map(artistLinks.map((a) => [String(a.ownerId), a]));
+
+  return Promise.all(
+    users.map(async (u) => {
+      const uid = String(u._id);
+      const prof = profileMap.get(uid);
+      const ord = orderMap.get(uid);
+      const art = artistMap.get(uid);
+      const resolvedAvatar = prof?.avatarUrl
+        ? await resolveAccessibleImageUrl(prof.avatarUrl, s3Client).catch(() => prof.avatarUrl)
+        : '';
+
+      return {
+        ...u,
+        avatarUrl: resolvedAvatar || '',
+        profileStatus: prof?.status || 'active',
+        subscription: subMap.get(uid) || null,
+        orderCount: ord?.orderCount || 0,
+        totalSpent: Number((ord?.totalSpent || 0).toFixed(2)),
+        lastOrderAt: ord?.lastOrderAt || null,
+        artistProfile: art
+          ? { _id: art._id, name: art.name, isActive: Boolean(art.isActive) }
+          : null,
+      };
+    })
+  );
+}
+
+router.get('/users/directory', action(async (req, res) => {
+  const filter = buildAdminUsersFilter(req.query);
+  const sort = resolveUsersSort(req.query.sort);
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+  const limit = Math.min(100, Math.max(10, parseInt(req.query.limit, 10) || 25));
+  const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 3600 * 1000);
+  const baseNotDeleted = { isDeleted: { $ne: true } };
+
+  const [
+    rawUsers,
+    total,
+    totalUsers,
+    verifiedUsers,
+    bannedUsers,
+    deactivatedUsers,
+    artistCount,
+    adminCount,
+    newLast7d,
+  ] = await Promise.all([
+    User.find(filter)
+      .select(
+        'username firstName lastName email countryCode phoneNumber role adminPermissions isEmailVerified isPhoneVerified isBan isDeactivated tokenVersion createdAt updatedAt'
+      )
+      .sort(sort)
+      .skip((page - 1) * limit)
+      .limit(limit)
+      .lean(),
+    User.countDocuments(filter),
+    User.countDocuments(baseNotDeleted),
+    User.countDocuments({ ...baseNotDeleted, isEmailVerified: true }),
+    User.countDocuments({ ...baseNotDeleted, isBan: true }),
+    User.countDocuments({ ...baseNotDeleted, isBan: { $ne: true }, isDeactivated: true }),
+    User.countDocuments({ ...baseNotDeleted, role: 'artist' }),
+    User.countDocuments({ ...baseNotDeleted, role: 'admin' }),
+    User.countDocuments({ ...baseNotDeleted, createdAt: { $gte: sevenDaysAgo } }),
+  ]);
+
+  const items = await enrichAdminUsersList(rawUsers);
+
+  res.json({
+    data: {
+      items,
+      total,
+      page,
+      limit,
+      pages: Math.max(1, Math.ceil(total / limit)),
+      summary: {
+        totalUsers,
+        activeUsers: Math.max(0, totalUsers - bannedUsers - deactivatedUsers),
+        verifiedUsers,
+        unverifiedUsers: Math.max(0, totalUsers - verifiedUsers),
+        bannedUsers,
+        deactivatedUsers,
+        artistCount,
+        adminCount,
+        newLast7d,
+      },
+    },
+  });
+}));
+
+router.get('/users/export', action(async (req, res) => {
+  const filter = buildAdminUsersFilter(req.query);
+  const sort = resolveUsersSort(req.query.sort);
+  const rawUsers = await User.find(filter)
+    .select(
+      'username firstName lastName email countryCode phoneNumber role isEmailVerified isBan isDeactivated createdAt'
+    )
+    .sort(sort)
+    .limit(2000)
+    .lean();
+
+  const enriched = await enrichAdminUsersList(rawUsers);
+  const csv = formatUsersDirectoryCsv(enriched);
+  const stamp = new Date().toISOString().slice(0, 10);
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="registered-users-${stamp}.csv"`);
+  return res.send(csv);
+}));
+
+router.get('/users/:id', action(async (req, res) => {
+  const userId = id(req.params.id);
+  const user = await User.findOne({ _id: userId, isDeleted: { $ne: true } })
+    .select(
+      'username firstName lastName email countryCode phoneNumber role adminPermissions isEmailVerified isPhoneVerified isBan isDeactivated tokenVersion createdAt updatedAt'
+    )
+    .lean();
+  if (!user) throw httpError(404, 'User not found.');
+
+  const [profile, artist, subscriptions, orders, orderTotals, playlists, sessions, devices, recentAudit] =
+    await Promise.all([
+      UserProfile.findOne({ userId }).lean(),
+      ReleaseArtist.findOne({ ownerId: userId }).select('name isActive genres verifiedAt createdAt').lean(),
+      UserSubscription.find({ userId })
+        .populate('subscriptionId', 'name planLevel currency price annualPrice')
+        .sort({ createdAt: -1 })
+        .limit(10)
+        .lean(),
+      Order.find({ user: userId })
+        .select('totalAmount currency status items carrier trackingNumber createdAt')
+        .sort({ createdAt: -1 })
+        .limit(10)
+        .lean(),
+      Order.aggregate([
+        { $match: { user: user._id, status: { $nin: ['pending', 'cancelled', 'failed'] } } },
+        { $group: { _id: null, count: { $sum: 1 }, totalSpent: { $sum: { $ifNull: ['$totalAmount', 0] } } } },
+      ]),
+      Playlist.find({ createdBy: userId, isActive: { $ne: false } })
+        .select('name visibility mediaItems createdAt')
+        .sort({ createdAt: -1 })
+        .limit(10)
+        .lean(),
+      Session.find({ userId, isActive: true })
+        .select('deviceInfo ipAddress location createdAt updatedAt')
+        .sort({ updatedAt: -1 })
+        .limit(15)
+        .lean(),
+      Device.find({ userId })
+        .select('platform deviceName appVersion updatedAt')
+        .sort({ updatedAt: -1 })
+        .limit(10)
+        .lean(),
+      Audit.find({ target: String(userId) })
+        .populate('actor', 'username email')
+        .sort({ createdAt: -1 })
+        .limit(10)
+        .lean(),
+    ]);
+
+  const resolvedAvatar = profile?.avatarUrl
+    ? await resolveAccessibleImageUrl(profile.avatarUrl, s3Client).catch(() => profile.avatarUrl)
+    : '';
+
+  res.json({
+    data: {
+      user: { ...user, avatarUrl: resolvedAvatar || '' },
+      profile: profile ? { ...profile, avatarUrl: resolvedAvatar || '' } : null,
+      artist: artist || null,
+      subscriptions,
+      orders,
+      orderSummary: {
+        orderCount: orderTotals[0]?.count || 0,
+        totalSpent: Number((orderTotals[0]?.totalSpent || 0).toFixed(2)),
+      },
+      playlists: (playlists || []).map((pl) => ({
+        _id: pl._id,
+        name: pl.name,
+        visibility: pl.visibility,
+        mediaCount: Array.isArray(pl.mediaItems) ? pl.mediaItems.length : 0,
+        createdAt: pl.createdAt,
+      })),
+      sessions,
+      devices,
+      recentAudit,
+    },
+  });
+}));
+
+router.patch('/users/:id', action(async (req, res) => {
+  const userId = id(req.params.id);
+  const patch = pick(req.body, [
+    'role',
+    'isBan',
+    'isDeactivated',
+    'isEmailVerified',
+    'firstName',
+    'lastName',
+  ]);
+  if (patch.role !== undefined && !['user', 'artist', 'admin'].includes(patch.role)) {
+    throw httpError(400, 'Invalid role. Supported roles: user, artist, admin.');
+  }
+  if (patch.firstName !== undefined) {
+    patch.firstName = String(patch.firstName || '').trim().slice(0, 80);
+  }
+  if (patch.lastName !== undefined) {
+    patch.lastName = String(patch.lastName || '').trim().slice(0, 80);
+  }
+  if (Object.keys(patch).length === 0) {
+    throw httpError(400, 'No valid user fields provided to update.');
+  }
+  if (String(userId) === String(req.user.userId)) {
+    if (patch.isBan === true || patch.isDeactivated === true) {
+      throw httpError(400, 'You cannot ban or deactivate your own admin account.');
+    }
+    if (patch.role && patch.role !== 'admin') {
+      throw httpError(400, 'You cannot remove your own admin role.');
+    }
+  }
+
+  const revokeTokens = patch.isBan === true || patch.isDeactivated === true || Boolean(patch.role);
+  const updateOps = {
+    $set: patch,
+    ...(revokeTokens ? { $inc: { tokenVersion: 1 } } : {}),
+  };
+
+  const item = await audited(req, 'user.update', userId, Object.keys(patch), async (session) => {
+    const user = await User.findOneAndUpdate(
+      { _id: userId, isDeleted: { $ne: true } },
+      updateOps,
+      { new: true, session }
+    ).select(
+      'username firstName lastName email role adminPermissions isEmailVerified isBan isDeactivated tokenVersion'
+    );
+    if (!user) throw httpError(404, 'User not found.');
+
+    if (patch.isBan !== undefined || patch.isDeactivated !== undefined || patch.role !== undefined) {
+      const profileSet = {};
+      if (patch.role !== undefined) profileSet.role = patch.role;
+      if (patch.isBan !== undefined || patch.isDeactivated !== undefined) {
+        profileSet.status = user.isBan ? 'suspended' : user.isDeactivated ? 'deactivated' : 'active';
+      }
+      await UserProfile.findOneAndUpdate({ userId }, { $set: profileSet }, { session });
+    }
+    if (patch.isBan === true || patch.isDeactivated === true) {
+      await Session.updateMany({ userId, isActive: true }, { $set: { isActive: false } }, { session });
+    }
+    return user;
+  });
+
+  res.json({ data: item });
+}));
+
+router.post('/users/:id/revoke-sessions', action(async (req, res) => {
+  const userId = id(req.params.id);
+  const result = await audited(
+    req,
+    'user.sessions.revoke',
+    userId,
+    ['tokenVersion', 'sessions'],
+    async (session) => {
+      const user = await User.findOneAndUpdate(
+        { _id: userId, isDeleted: { $ne: true } },
+        { $inc: { tokenVersion: 1 } },
+        { new: true, session }
+      ).select('username email tokenVersion');
+      if (!user) throw httpError(404, 'User not found.');
+      const sessRes = await Session.updateMany(
+        { userId, isActive: true },
+        { $set: { isActive: false } },
+        { session }
+      );
+      return { user, deactivatedSessions: sessRes.modifiedCount || 0 };
+    }
+  );
+  res.json({
+    data: {
+      revoked: true,
+      tokenVersion: result.user.tokenVersion,
+      deactivatedSessions: result.deactivatedSessions,
+    },
+  });
+}));
+
+router.delete('/users/:id', action(async (req, res) => {
+  const userId = id(req.params.id);
+  if (String(userId) === String(req.user.userId)) {
+    throw httpError(400, 'You cannot delete your own admin account.');
+  }
+  const deletedUser = await audited(
+    req,
+    'user.delete',
+    userId,
+    ['isDeleted', 'isDeactivated'],
+    async (session) => {
+      const user = await User.findOneAndUpdate(
+        { _id: userId, isDeleted: { $ne: true } },
+        { $set: { isDeleted: true, isDeactivated: true }, $inc: { tokenVersion: 1 } },
+        { new: true, session }
+      ).select('username email isDeleted');
+      if (!user) throw httpError(404, 'User not found.');
+      await UserProfile.findOneAndUpdate({ userId }, { $set: { status: 'deleted' } }, { session });
+      await Session.updateMany({ userId, isActive: true }, { $set: { isActive: false } }, { session });
+      return user;
+    }
+  );
+  res.json({ data: { deleted: true, _id: deletedUser._id } });
 }));
 router.get('/audit', action(async (req, res) => {
   const {
@@ -3061,13 +3500,219 @@ router.post('/diagnostics/test-email', action(async (req, res) => {
   if (!recipient || !recipient.includes('@')) {
     throw httpError(400, 'Valid recipient email is required.');
   }
+  const settings = await loadPlatformSettings().catch(() => ({}));
+  const rendered = renderDiagnosticTestEmail({
+    recipient,
+    adminName: adminUser?.username || 'Admin',
+    brandName: settings?.legal?.brandName || 'Music Collision Radio',
+  });
   await transporter.sendMail({
-    from: `"Music Collision Radio Admin" <${process.env.EMAIL_USER}>`,
+    from: getSenderAddress(),
     to: recipient,
-    subject: 'Music Collision Radio — Admin SMTP Diagnostic Test',
-    text: `Hello ${adminUser?.username || 'Admin'}, your SMTP email pipeline is working properly (${new Date().toISOString()}).`,
+    subject: rendered.subject,
+    text: rendered.text,
+    html: rendered.html,
   });
   res.json({ data: { sent: true, recipient } });
+}));
+
+router.get('/emails/registry', action(async (_req, res) => {
+  const settings = await loadPlatformSettings().catch(() => ({}));
+  res.json({ data: buildAdminEmailRegistry({ settings, env: process.env }) });
+}));
+
+router.post('/emails/preview-test', action(async (req, res) => {
+  if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
+    throw httpError(503, 'SMTP credentials (EMAIL_USER / EMAIL_PASS) are not configured.');
+  }
+  const templateId = String(req.body?.templateId || '').trim();
+  if (!templateId) {
+    throw httpError(400, 'Select an email template to send.');
+  }
+  const adminUser = await User.findById(req.user.userId).select('email username').lean();
+  const recipient = String(req.body?.email || adminUser?.email || '').trim();
+  if (!recipient || !recipient.includes('@')) {
+    throw httpError(400, 'Valid recipient email is required.');
+  }
+  const settings = await loadPlatformSettings().catch(() => ({}));
+  const scenario = getEmailScenarioById(templateId, { settings, env: process.env });
+  if (!scenario) {
+    throw httpError(404, 'Email scenario not found.');
+  }
+  if (scenario.status !== 'configured' || !scenario.preview?.html) {
+    throw httpError(400, 'This scenario does not have a configured email template yet.');
+  }
+  await transporter.sendMail({
+    from: getSenderAddress(),
+    to: recipient,
+    subject: `[TEST PREVIEW] ${scenario.preview.subject}`,
+    text: scenario.preview.text,
+    html: scenario.preview.html,
+  });
+  res.json({ data: { sent: true, recipient, templateId } });
+}));
+
+function buildBackendLogFilter(query = {}) {
+  const filter = {};
+  const level = String(query.level || 'all').trim().toLowerCase();
+  if (level && level !== 'all' && ['error', 'warn', 'info', 'http', 'verbose', 'debug', 'silly'].includes(level)) {
+    filter.level = level;
+  }
+
+  const method = String(query.method || 'all').trim().toUpperCase();
+  if (method && method !== 'ALL' && ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+    filter.method = method;
+  }
+
+  const statusGroup = String(query.statusGroup || 'all').trim().toLowerCase();
+  if (statusGroup === '2xx') filter.status = { $gte: 200, $lt: 300 };
+  else if (statusGroup === '4xx') filter.status = { $gte: 400, $lt: 500 };
+  else if (statusGroup === '5xx') filter.status = { $gte: 500, $lt: 600 };
+
+  const instanceId = String(query.instanceId || '').trim();
+  if (instanceId && instanceId !== 'all') {
+    filter.instanceId = instanceId;
+  }
+
+  const requestId = String(query.requestId || '').trim();
+  if (requestId) {
+    filter.requestId = requestId;
+  }
+
+  const hours = Number(query.hours);
+  if (Number.isFinite(hours) && hours > 0) {
+    filter.timestamp = { $gte: new Date(Date.now() - hours * 3600 * 1000) };
+  }
+
+  const search = String(query.search || '').trim();
+  if (search) {
+    const safeRe = new RegExp(escapeRegex(search.slice(0, 120)), 'i');
+    filter.$or = [
+      { message: safeRe },
+      { path: safeRe },
+      { requestId: safeRe },
+      { stack: safeRe },
+      { userId: safeRe },
+      { instanceId: safeRe },
+    ];
+  }
+
+  return filter;
+}
+
+router.get('/logs/backend', action(async (req, res) => {
+  await mongoLogTransport.flush().catch(() => 0);
+  const filter = buildBackendLogFilter(req.query);
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+  const limit = Math.min(200, Math.max(10, parseInt(req.query.limit, 10) || 50));
+  const now = Date.now();
+  const since24h = new Date(now - 24 * 3600 * 1000);
+  const since1h = new Date(now - 3600 * 1000);
+  const since7d = new Date(now - 7 * 24 * 3600 * 1000);
+
+  const [
+    items,
+    total,
+    last24hTotal,
+    last24hErrors,
+    last24hWarnings,
+    last1hErrors,
+    instances,
+  ] = await Promise.all([
+    ServerLog.find(filter)
+      .sort({ timestamp: -1, _id: -1 })
+      .skip((page - 1) * limit)
+      .limit(limit)
+      .lean(),
+    ServerLog.countDocuments(filter),
+    ServerLog.countDocuments({ timestamp: { $gte: since24h } }),
+    ServerLog.countDocuments({ level: 'error', timestamp: { $gte: since24h } }),
+    ServerLog.countDocuments({ level: 'warn', timestamp: { $gte: since24h } }),
+    ServerLog.countDocuments({ level: 'error', timestamp: { $gte: since1h } }),
+    ServerLog.distinct('instanceId', { timestamp: { $gte: since7d }, instanceId: { $ne: '' } }),
+  ]);
+
+  res.json({
+    data: {
+      items,
+      total,
+      page,
+      limit,
+      pages: Math.max(1, Math.ceil(total / limit)),
+      instances: (instances || []).filter(Boolean).sort(),
+      transport: {
+        enabled: !mongoLogTransport.silent,
+        level: mongoLogTransport.level || 'info',
+        bufferedCount: mongoLogTransport.getBufferLength(),
+        currentInstance: mongoLogTransport.instanceId,
+        retentionDays: 14,
+      },
+      summary: {
+        last24hTotal,
+        last24hErrors,
+        last24hWarnings,
+        last1hErrors,
+        activeInstances: (instances || []).filter(Boolean).length,
+      },
+    },
+  });
+}));
+
+router.get('/logs/backend/export', action(async (req, res) => {
+  await mongoLogTransport.flush().catch(() => 0);
+  const filter = buildBackendLogFilter(req.query);
+  const format = String(req.query.format || 'txt').toLowerCase() === 'json' ? 'json' : 'txt';
+  const rows = await ServerLog.find(filter)
+    .sort({ timestamp: -1, _id: -1 })
+    .limit(2000)
+    .lean();
+
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+  if (format === 'json') {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="pe_backend-logs-${stamp}.json"`);
+    return res.send(JSON.stringify(rows, null, 2));
+  }
+
+  const lines = rows.map((row) => {
+    const ts = row.timestamp ? new Date(row.timestamp).toISOString() : '';
+    const lvl = String(row.level || 'info').toUpperCase();
+    const httpPart = row.method ? ` ${row.method} ${row.path || ''} (${row.status ?? '-'}, ${row.durationMs ?? '-'}ms)` : '';
+    const reqPart = row.requestId ? ` [req:${row.requestId}]` : '';
+    const instPart = row.instanceId ? ` [${row.instanceId}]` : '';
+    const stackPart = row.stack ? `\n  ${row.stack}` : '';
+    return `${ts} [${lvl}]${instPart}${reqPart}${httpPart} — ${row.message || ''}${stackPart}`;
+  });
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="pe_backend-logs-${stamp}.log"`);
+  return res.send(lines.join('\n'));
+}));
+
+router.delete('/logs/backend', action(async (req, res) => {
+  const rawDays = req.body?.olderThanDays ?? req.query?.olderThanDays;
+  const olderThanDays = rawDays === undefined ? 7 : Math.max(0, parseInt(rawDays, 10) || 0);
+  const deleteFilter =
+    olderThanDays > 0
+      ? { timestamp: { $lt: new Date(Date.now() - olderThanDays * 24 * 3600 * 1000) } }
+      : {};
+
+  const result = await ServerLog.deleteMany(deleteFilter);
+  await Audit.create({
+    actor: req.user.userId,
+    action: 'server_logs.purge',
+    target: 'ServerLog',
+    targetType: 'system',
+    targetTitle: `Purged ${result.deletedCount || 0} backend log(s)`,
+    fields: ['olderThanDays'],
+    details: { olderThanDays, deletedCount: result.deletedCount || 0 },
+  }).catch(() => {});
+
+  res.json({
+    data: {
+      deletedCount: result.deletedCount || 0,
+      olderThanDays,
+    },
+  });
 }));
 
 router.post('/diagnostics/test-push', action(async (req, res) => {

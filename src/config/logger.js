@@ -4,6 +4,7 @@
 import { createLogger, format, transports } from 'winston';
 import DailyRotateFile from 'winston-daily-rotate-file';  
 import path from 'path';
+import MongoServerLogTransport from '../utils/winstonMongoTransport.js';
 
 const logFormat = format.printf((info) => {
   const { timestamp, level, message, logId, userId, stack, ...meta } = info;
@@ -16,6 +17,10 @@ const logFormat = format.printf((info) => {
   return `${timestamp} [${level.toUpperCase()}] [logId:${logId || '-'}] [user:${userId || 'guest'}]: ${stack || message}${metaStr}`;
 });
 
+const mongoLogTransport = new MongoServerLogTransport({
+  level: process.env.MONGO_LOG_LEVEL || process.env.LOG_LEVEL || 'info',
+  silent: process.env.DISABLE_MONGO_LOG_TRANSPORT === 'true',
+});
 
 const logger = createLogger({
   level: process.env.LOG_LEVEL || 'info',
@@ -42,7 +47,8 @@ const logger = createLogger({
       maxSize: '5m',
       maxFiles: '30d',
       level: 'error',
-    })
+    }),
+    mongoLogTransport,
   ],
   exceptionHandlers: [
     new transports.File({ filename: path.join('logs', 'exceptions.log') })
@@ -57,4 +63,4 @@ const stream = {
   write: (message) => logger.http(message.trim()),
 };
 
-export { logger, stream }; // ✅ Use ESM export
+export { logger, stream, mongoLogTransport }; // ✅ Use ESM export

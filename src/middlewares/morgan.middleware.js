@@ -3,6 +3,7 @@
 // const { stream } = require('../config/logger');
 import morgan from 'morgan';
 import { stream } from '../config/logger.js';
+import { redactSensitiveData } from '../utils/winstonMongoTransport.js';
 
 // Custom tokens
 morgan.token('log-id', (req) => req.logId || '-');
@@ -18,13 +19,13 @@ morgan.token('response-time', (req, res, digits) => {
 });
 morgan.token('safe-body', (req) => {
   // Filter sensitive fields before logging
-  const { password, token, ...safeBody } = req.body || {};
-  return JSON.stringify(safeBody);
+  return JSON.stringify(redactSensitiveData(req.body || {}));
 });
 
-// Skip health checks and other noise
-const skip = (req, res) => {
-  return req.originalUrl === '/health';
+// Skip health checks and log-viewer polling noise
+const skip = (req) => {
+  const url = req.originalUrl || '';
+  return url === '/health' || url === '/api/health' || url.startsWith('/api/v1/admin/logs');
 };
 
 // Define format string

@@ -27,7 +27,12 @@ import EmailVerificationToken from '../../models/EmailVerificationToken.js';
 import PasswordResetToken from '../../models/PasswordResetToken.js';
 import authService from './authServices.js';
 import { successResponse, errorResponse } from '../../utils/responseTemplate.js';
-import { sendVerificationEmail, sendPasswordResetEmail } from '../../utils/emailServices.js';
+import {
+  sendVerificationEmail,
+  sendPasswordResetEmail,
+  sendWelcomeVerifiedEmail,
+  sendPasswordChangedEmail,
+} from '../../utils/emailServices.js';
 import { sendVerificationSMS } from '../../utils/smsServices.js';
 import { createRequestLogger } from '../../utils/requestLogger.js';
 
@@ -291,6 +296,11 @@ const resetPassword = async (req, res) => {
   if (!validationResult(req).isEmpty()) return res.status(400).json({ message: 'Invalid reset token or password.' });
   try {
     await completeReset(req.body.email, req.body.resetToken, req.body.newPassword);
+    void sendPasswordChangedEmail(req.body.email, {
+      userName: String(req.body.email || '').split('@')[0] || 'Listener',
+      email: req.body.email,
+      method: 'password_reset',
+    });
     return res.json(successResponse({}, 'Password updated. Please sign in.'));
   } catch (error) { return res.status(error.status || 500).json({ message: error.status ? error.message : 'Unable to reset password.' }); }
 };
@@ -409,8 +419,16 @@ const verifyEmail = async (req, res) => {
 
     const consumed = await EmailVerificationToken.findOneAndDelete({ _id: tokenEntry._id, token: hashSecret(otp), expiresAt: { $gt: new Date() }, isUsed: false });
     if (!consumed) return res.status(400).json(errorResponse({message:'Invalid verification code.'},400));
+    const wasVerified = Boolean(user.isEmailVerified);
     user.isEmailVerified = true;
     await user.save();
+    if (!wasVerified) {
+      void sendWelcomeVerifiedEmail(user.email, {
+        userName: user.firstName || user.username || 'Listener',
+        email: user.email,
+        authProvider: 'email',
+      });
+    }
 
     const token = jwt.sign(
       { userId: user._id, role: user.role, tokenVersion: user.tokenVersion ?? 0 },
@@ -486,6 +504,13 @@ const googleAuth = async (req, res) => {
     const payload = ticket.getPayload();
 
     const user = await authService.googleAuth(payload);
+    if (user._isNewAccount) {
+      void sendWelcomeVerifiedEmail(user.email, {
+        userName: user.firstName || user.username || 'Listener',
+        email: user.email,
+        authProvider: 'google',
+      });
+    }
     const token = jwt.sign(
       { userId: user._id, role: user.role, tokenVersion: user.tokenVersion ?? 0 },
       process.env.JWT_SECRET_KEY,
@@ -564,6 +589,13 @@ const appleAuth = async (req, res) => {
       given_name,
       family_name,
     });
+    if (user._isNewAccount) {
+      void sendWelcomeVerifiedEmail(user.email, {
+        userName: user.firstName || user.username || 'Listener',
+        email: user.email,
+        authProvider: 'apple',
+      });
+    }
     const token = jwt.sign(
       { userId: user._id, role: user.role, tokenVersion: user.tokenVersion ?? 0 },
       process.env.JWT_SECRET_KEY,

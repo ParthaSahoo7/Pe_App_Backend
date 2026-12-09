@@ -69,6 +69,7 @@ const googleAuth = async (googleProfile) => {
         });
         await user.save();
         await new UserProfile({ userId: user._id }).save();
+        user._isNewAccount = true;
     }
     if (user.isBan || user.isDeactivated || user.isDeleted) throw httpError(403, 'Account unavailable.');
     return user;
@@ -89,6 +90,7 @@ const appleAuth = async (appleProfile) => {
         });
         await user.save();
         await new UserProfile({ userId: user._id }).save();
+        user._isNewAccount = true;
     }
     if (user.isBan || user.isDeactivated || user.isDeleted) throw httpError(403, 'Account unavailable.');
     return user;

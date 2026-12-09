@@ -161,7 +161,16 @@ app.get('/api/health', async (req, res) => {
 
 app.use((error, req, res, next) => {
   if (res.headersSent) return next(error);
-  res.status(error.status || 500).json({ message: error.status ? error.message : 'An unexpected error occurred.', code: error.code || 'SERVER_ERROR' });
+  const status = error.status || 500;
+  res.locals.errorMessage = error.message || 'An unexpected error occurred.';
+  res.locals.errorCode = error.code || 'SERVER_ERROR';
+  if (status >= 500 && error.stack) {
+    res.locals.errorStack = error.stack;
+  }
+  res.status(status).json({
+    message: error.status ? error.message : 'An unexpected error occurred.',
+    code: error.code || 'SERVER_ERROR',
+  });
 });
 
 // 404 handler

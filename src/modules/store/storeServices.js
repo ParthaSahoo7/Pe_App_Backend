@@ -24,6 +24,7 @@ import {
   normalizeExternalOrderStatus,
 } from './courierService.js';
 import { loadStoreSettings, quoteOrder } from './taxService.js';
+import { sendOrderFulfillmentEmail } from '../../utils/emailServices.js';
 
 const fields = (data) =>
   Object.fromEntries(
@@ -789,6 +790,20 @@ export async function processCourierWebhook(providerKey, payload = {}, headers =
       type: 'order',
       link: '/(tabs)/profile/orderHistory',
     }).catch(() => {});
+
+    const recipientUser = await UserAuth.findById(order.user).select('email username firstName').lean().catch(() => null);
+    if (recipientUser?.email) {
+      void sendOrderFulfillmentEmail(recipientUser.email, {
+        customerName: recipientUser.firstName || recipientUser.username || 'Listener',
+        orderId: String(order._id),
+        status: mappedStatus,
+        carrier: updated?.carrier || order.carrier || '',
+        trackingNumber: updated?.trackingNumber || order.trackingNumber || '',
+        trackingUrl: updated?.trackingUrl || order.trackingUrl || '',
+        estimatedDeliveryAt: updated?.estimatedDeliveryAt || order.estimatedDeliveryAt,
+        note: eventEntry.description || '',
+      });
+    }
   }
 
   return updated;

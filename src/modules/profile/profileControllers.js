@@ -3,14 +3,17 @@ import UserProfile from '../../models/UserProfile.js';
 import Device from '../../models/PushDevice.js';
 import jwt from 'jsonwebtoken';
 import { httpError } from '../../utils/security.js';
-import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
-import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { S3Client } from '@aws-sdk/client-s3';
 import {
   ALLOWED_IMAGE_CONTENT_TYPES,
   createPublicImagePresignedUpload,
+  resolveAccessibleImageUrl,
 } from '../../utils/s3ImageUrl.js';
-import { extractS3Location } from '../../domain/sharePreview.js';
 import { normalizeHttpsUrlField } from '../../domain/studioProfile.js';
+import {
+  sendPasswordChangedEmail,
+  sendAccountDeletedEmail,
+} from '../../utils/emailServices.js';
 
 let cachedS3Client = null;
 function getS3Client() {
@@ -19,38 +22,6 @@ function getS3Client() {
   if (!region) return null;
   cachedS3Client = new S3Client({ region });
   return cachedS3Client;
-}
-
-function canonicalizeAvatarUrl(rawUrl) {
-  const clean = normalizeHttpsUrlField(rawUrl, 'Avatar URL');
-  const s3Loc = extractS3Location(clean);
-  if (!s3Loc) return clean;
-  try {
-    const parsed = new URL(clean);
-    parsed.search = '';
-    return parsed.toString();
-  } catch {
-    return clean;
-  }
-}
-
-async function resolveUserAvatarUrl(rawUrl, s3Client) {
-  if (typeof rawUrl !== 'string') return '';
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return '';
-  const s3Loc = extractS3Location(trimmed);
-  if (!s3Loc || !s3Client) {
-    return trimmed;
-  }
-  try {
-    return await getSignedUrl(
-      s3Client,
-      new GetObjectCommand({ Bucket: s3Loc.bucket, Key: s3Loc.key }),
-      { expiresIn: 3600 }
-    );
-  } catch {
-    return trimmed;
-  }
 }
 
 export const getProfile = async (req, res) => {
@@ -64,7 +35,7 @@ export const getProfile = async (req, res) => {
     throw httpError(404, 'User not found.');
   }
 
-  const avatarUrl = await resolveUserAvatarUrl(profile?.avatarUrl || '', getS3Client());
+  const avatarUrl = await resolveAccessibleImageUrl(profile?.avatarUrl || '', getS3Client());
 
   const combined = {
     _id: auth._id,
@@ -115,7 +86,7 @@ export const updateProfile = async (req, res) => {
   if (bio !== undefined) profileUpdates.bio = String(bio).trim().slice(0, 500);
   if (avatarUrl !== undefined) {
     const cleanAvatar = String(avatarUrl || '').trim();
-    profileUpdates.avatarUrl = cleanAvatar ? canonicalizeAvatarUrl(cleanAvatar) : '';
+    profileUpdates.avatarUrl = cleanAvatar ? normalizeHttpsUrlField(cleanAvatar, 'Avatar URL') : '';
   }
   if (language !== undefined) profileUpdates.language = String(language).trim();
   if (theme !== undefined && ['light', 'dark'].includes(theme)) profileUpdates.theme = theme;
@@ -128,7 +99,7 @@ export const updateProfile = async (req, res) => {
 
   const [auth, resolvedAvatarUrl] = await Promise.all([
     UserAuth.findById(userId).select('-password -tokenVersion').lean(),
-    resolveUserAvatarUrl(updatedProfile?.avatarUrl || '', getS3Client()),
+    resolveAccessibleImageUrl(updatedProfile?.avatarUrl || '', getS3Client()),
   ]);
 
   res.json({
@@ -163,8 +134,7 @@ export const getAvatarPresignedUrl = async (req, res) => {
   if (!filename || typeof filename !== 'string' || !filename.trim()) {
     throw httpError(400, 'Filename is required.');
   }
-  const rawType = String(contentType || 'image/jpeg').trim().toLowerCase();
-  const resolvedType = rawType === 'image/jpg' ? 'image/jpeg' : rawType;
+  const resolvedType = String(contentType || 'image/jpeg').trim().toLowerCase();
   if (!ALLOWED_IMAGE_CONTENT_TYPES.includes(resolvedType)) {
     throw httpError(400, 'Choose a JPEG, PNG, WebP, GIF, or AVIF image.');
   }
@@ -174,12 +144,7 @@ export const getAvatarPresignedUrl = async (req, res) => {
     filename: filename.trim(),
     contentType: resolvedType,
   });
-  const viewUrl = await getSignedUrl(
-    s3,
-    new GetObjectCommand({ Bucket: process.env.AWS_S3_BUCKET, Key: data.key }),
-    { expiresIn: 3600 }
-  ).catch(() => data.publicUrl);
-  res.json({ data: { ...data, viewUrl } });
+  res.json({ data });
 };
 
 export const changePassword = async (req, res) => {
@@ -208,6 +173,12 @@ export const changePassword = async (req, res) => {
   user.tokenVersion = (user.tokenVersion ?? 0) + 1;
   await user.save();
 
+  void sendPasswordChangedEmail(user.email, {
+    userName: user.firstName || user.username || 'Listener',
+    email: user.email,
+    method: 'account_settings',
+  });
+
   const token = jwt.sign(
     { userId: user._id, role: user.role, tokenVersion: user.tokenVersion },
     process.env.JWT_SECRET_KEY,
@@ -223,14 +194,21 @@ export const changePassword = async (req, res) => {
 export const deleteAccount = async (req, res) => {
   const userId = req.user.userId;
 
-  await Promise.all([
+  const [deletedUser] = await Promise.all([
     UserAuth.findByIdAndUpdate(userId, {
       $set: { isDeleted: true, isDeactivated: true },
       $inc: { tokenVersion: 1 },
-    }),
+    }).select('email username firstName'),
     UserProfile.findOneAndUpdate({ userId }, { $set: { status: 'deleted' } }),
     Device.deleteMany({ userId }),
   ]);
+
+  if (deletedUser?.email) {
+    void sendAccountDeletedEmail(deletedUser.email, {
+      userName: deletedUser.firstName || deletedUser.username || 'Listener',
+      email: deletedUser.email,
+    });
+  }
 
   res.json({
     data: { deleted: true },

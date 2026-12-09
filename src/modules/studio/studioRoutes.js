@@ -9,6 +9,10 @@ import Media from '../../models/Media.js';
 import User from '../../models/UserAuth.js';
 import Audit from '../../models/AuditEvent.js';
 import {httpError} from '../../utils/security.js';
+import {
+  sendCreatorApplicationDecisionEmail,
+  sendCreatorReleaseModerationEmail,
+} from '../../utils/emailServices.js';
 import {parseLyrics} from '../../domain/lyrics.js';
 import Album from '../../models/Album.js';
 import {recalculateAlbumMetrics} from '../album/albumServices.js';
@@ -254,6 +258,7 @@ router.post('/applications/:id/review',requireRole('admin'),action(async(req,res
  const applicationId=id(req.params.id),{decision,revision}=req.body,note=text(req.body.note||'','review note',3000);
  if(!['approved','changes_requested','rejected'].includes(decision)||!Number.isInteger(revision))throw httpError(400,'Invalid review decision.');
  if(decision!=='approved'&&!note)throw httpError(400,'Explain the decision for the applicant.');
+ let reviewedAppMeta=null;
  await transaction(req,`artist.application.${decision}`,applicationId,async session=>{
   const application=await Application.findOne({_id:applicationId,status:'pending',revision}).session(session);if(!application)throw httpError(409,'Application changed. Refresh before reviewing.');
   if(String(application.userId)===req.user.userId)throw httpError(403,'You cannot approve your own application.');
@@ -267,13 +272,22 @@ router.post('/applications/:id/review',requireRole('admin'),action(async(req,res
    user.role='artist';await user.save({session});
   }
   Object.assign(application,{status:decision,reviewNote:note,reviewedBy:req.user.userId,reviewedAt:new Date()});await application.save({session});
- });res.json({data:{reviewed:true}});
+  reviewedAppMeta={userId:application.userId,stageName:application.stageName,reviewedAt:application.reviewedAt};
+ });
+ if(reviewedAppMeta?.userId){
+  const applicant=await User.findById(reviewedAppMeta.userId).select('email username firstName').lean().catch(()=>null);
+  if(applicant?.email){
+   void sendCreatorApplicationDecisionEmail(applicant.email,{applicantName:applicant.firstName||applicant.username||reviewedAppMeta.stageName||'Creator',stageName:reviewedAppMeta.stageName,decision,reviewNote:note,reviewedAt:reviewedAppMeta.reviewedAt});
+  }
+ }
+ res.json({data:{reviewed:true}});
 }));
 router.post('/reviews/:id',requireRole('admin'),action(async(req,res)=>{
  const mediaId=id(req.params.id),{decision,revision}=req.body,note=text(req.body.note||'','review note',3000);
  if(!['approved','changes_requested','rejected'].includes(decision)||!Number.isInteger(revision))throw httpError(400,'Invalid review decision.');
  for(const key of ['isPremium','downloadEnabled'])if(req.body[key]!==undefined&&typeof req.body[key]!=='boolean')throw httpError(400,'Publication options must be booleans.');
  if(decision!=='approved'&&!note)throw httpError(400,'Explain the decision for the artist.');
+ let reviewedMediaMeta=null;
  await transaction(req,`content.${decision}`,mediaId,async session=>{
   const doc=await Media.findOne({_id:mediaId,reviewStatus:'pending',reviewRevision:revision}).session(session);if(!doc)throw httpError(409,'Submission changed. Refresh before reviewing.');
   if(decision==='approved'&&doc.transcodingStatus!=='completed')throw httpError(409,'Processing must finish before publication.');
@@ -282,6 +296,14 @@ router.post('/reviews/:id',requireRole('admin'),action(async(req,res)=>{
   Object.assign(doc,{...(decision==='approved'?{isActive:true}:{}),reviewStatus:decision,reviewNote:note,reviewedAt:new Date(),reviewedBy:req.user.userId,isPublished:decision==='approved',visibility:decision==='approved'?'public':'private'});await doc.save({session});
   if(decision==='approved')await Artist.updateOne({ownerId:doc.uploadedBy},{$addToSet:{media:doc._id}},{session});
   if(doc.albumId){const parentAlbum=await Album.findById(doc.albumId).session(session);if(parentAlbum){await recalculateAlbumMetrics(parentAlbum,session);await parentAlbum.save({session});}}
- });res.json({data:{reviewed:true}});
+  reviewedMediaMeta={uploadedBy:doc.uploadedBy,title:doc.title,artist:doc.artist,type:doc.type,reviewedAt:doc.reviewedAt};
+ });
+ if(reviewedMediaMeta?.uploadedBy){
+  const creatorUser=await User.findById(reviewedMediaMeta.uploadedBy).select('email username firstName').lean().catch(()=>null);
+  if(creatorUser?.email){
+   void sendCreatorReleaseModerationEmail(creatorUser.email,{creatorName:creatorUser.firstName||creatorUser.username||reviewedMediaMeta.artist||'Creator',artistName:reviewedMediaMeta.artist||creatorUser.username||'Artist',releaseTitle:reviewedMediaMeta.title||'Submission',releaseKind:reviewedMediaMeta.type||'audio',decision,reviewNote:note,reviewedAt:reviewedMediaMeta.reviewedAt});
+  }
+ }
+ res.json({data:{reviewed:true}});
 }));
 export default router;
