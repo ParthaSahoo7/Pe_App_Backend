@@ -12,6 +12,8 @@ dist
 dist-ssr
 *.local
 .env
+*.p8
+certs/private/
 
 # Editor directories and files
 .vscode/*
