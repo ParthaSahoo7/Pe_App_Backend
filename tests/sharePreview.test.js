@@ -57,7 +57,7 @@ test('buildAssetLinksPayload and buildAppleAppSiteAssociationPayload expose vali
     )
   );
   const aasa = buildAppleAppSiteAssociationPayload({ teamId: 'TEAM123' });
-  assert.equal(aasa.applinks.details[0].appID, 'TEAM123.com.peententainment.musicapp');
+  assert.equal(aasa.applinks.details[0].appID, 'TEAM123.com.peentertainment.musicapp');
   assert.ok(aasa.applinks.details[0].paths.includes('/share/*'));
 });
 
