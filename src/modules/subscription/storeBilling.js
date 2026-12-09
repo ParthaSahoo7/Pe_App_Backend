@@ -18,14 +18,27 @@ import {
 import { httpError } from '../../utils/security.js';
 import { sendSubscriptionLifecycleEmail } from '../../utils/emailServices.js';
 
+export function resolveApplePrivateKey(env = process.env) {
+ const raw = String(env.APPLE_PRIVATE_KEY || env.APPLE_PRIVATE_KEY_PATH || '').trim();
+ if (!raw) return '';
+ if (raw.includes('-----BEGIN')) {
+  return raw.replace(/\\n/g, '\n');
+ }
+ if (raw.startsWith('LS0tLS1CRUdJTi')) {
+  return Buffer.from(raw, 'base64').toString('utf8');
+ }
+ return readFileSync(raw, 'utf8');
+}
+
 function apple() {
- const required = ['APPLE_PRIVATE_KEY_PATH', 'APPLE_KEY_ID', 'APPLE_ISSUER_ID', 'APPLE_BUNDLE_ID', 'APPLE_ROOT_CA_PATHS'];
- if (required.some(k => !process.env[k])) throw httpError(503, 'Apple subscriptions are not configured.');
+ const appleKey = resolveApplePrivateKey(process.env);
+ const required = ['APPLE_KEY_ID', 'APPLE_ISSUER_ID', 'APPLE_BUNDLE_ID', 'APPLE_ROOT_CA_PATHS'];
+ if (!appleKey || required.some(k => !process.env[k])) throw httpError(503, 'Apple subscriptions are not configured.');
  const env = process.env.APPLE_ENVIRONMENT === 'Sandbox' ? Environment.SANDBOX : Environment.PRODUCTION;
  if (env === Environment.PRODUCTION && !process.env.APPLE_APP_ID) throw httpError(503, 'Apple app ID is not configured.');
  const verifier = new SignedDataVerifier(process.env.APPLE_ROOT_CA_PATHS.split(',').map(p => readFileSync(p.trim())), true, env,
    process.env.APPLE_BUNDLE_ID, process.env.APPLE_APP_ID ? Number(process.env.APPLE_APP_ID) : undefined);
- const client = new AppStoreServerAPIClient(readFileSync(process.env.APPLE_PRIVATE_KEY_PATH, 'utf8'), process.env.APPLE_KEY_ID,
+ const client = new AppStoreServerAPIClient(appleKey, process.env.APPLE_KEY_ID,
    process.env.APPLE_ISSUER_ID, process.env.APPLE_BUNDLE_ID, env);
  return { verifier, client };
 }
