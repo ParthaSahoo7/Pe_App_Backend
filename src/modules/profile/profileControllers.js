@@ -10,6 +10,7 @@ import {
   resolveAccessibleImageUrl,
 } from '../../utils/s3ImageUrl.js';
 import { normalizeHttpsUrlField } from '../../domain/studioProfile.js';
+import { resolveAuthDisplayName } from '../auth/appleProfileHelper.js';
 import {
   sendPasswordChangedEmail,
   sendAccountDeletedEmail,
@@ -44,7 +45,7 @@ export const getProfile = async (req, res) => {
     email: auth.email,
     firstName: auth.firstName || '',
     lastName: auth.lastName || '',
-    name: [auth.firstName, auth.lastName].filter(Boolean).join(' ') || auth.username,
+    name: resolveAuthDisplayName(auth),
     phoneNumber: auth.phoneNumber || '',
     countryCode: auth.countryCode || '+1',
     role: auth.role,

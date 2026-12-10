@@ -22,6 +22,10 @@ import { requestReset, verifyReset, completeReset } from './passwordResetService
 import { createOtp, publicUser, hashSecret } from '../../utils/security.js';
 import { OAuth2Client } from 'google-auth-library';
 import appleSignin from 'apple-signin-auth';
+import {
+  resolveAuthDisplayName,
+  sanitizeAppleNamePart,
+} from './appleProfileHelper.js';
 import UserAuth from '../../models/UserAuth.js';
 import EmailVerificationToken from '../../models/EmailVerificationToken.js';
 import PasswordResetToken from '../../models/PasswordResetToken.js';
@@ -523,7 +527,7 @@ const googleAuth = async (req, res) => {
       email: user.email,
       firstName: user.firstName || '',
       lastName: user.lastName || '',
-      name: [user.firstName, user.lastName].filter(Boolean).join(' ') || user.username,
+      name: resolveAuthDisplayName(user),
       phoneNumber: user.phoneNumber || '',
       role: user.role,
     };
@@ -570,11 +574,12 @@ const appleAuth = async (req, res) => {
     }
 
     if (!process.env.APPLE_CLIENT_ID) throw new Error('Apple sign-in is not configured.');
-    const { identityToken } = req.body;
+    const { identityToken, firstName, lastName, fullName } = req.body;
     const {
       email,
       sub: appleId,
       email_verified,
+      is_private_email,
       given_name,
       family_name,
     } = await appleSignin.verifyIdToken(identityToken, {
@@ -582,12 +587,16 @@ const appleAuth = async (req, res) => {
       nonce: undefined,
     });
 
+    const reqFirstName = sanitizeAppleNamePart(firstName ?? fullName?.givenName);
+    const reqLastName = sanitizeAppleNamePart(lastName ?? fullName?.familyName);
+
     const user = await authService.appleAuth({
       email,
       appleId,
       email_verified,
-      given_name,
-      family_name,
+      is_private_email,
+      given_name: sanitizeAppleNamePart(given_name) || reqFirstName,
+      family_name: sanitizeAppleNamePart(family_name) || reqLastName,
     });
     if (user._isNewAccount) {
       void sendWelcomeVerifiedEmail(user.email, {
@@ -608,7 +617,7 @@ const appleAuth = async (req, res) => {
       email: user.email,
       firstName: user.firstName || '',
       lastName: user.lastName || '',
-      name: [user.firstName, user.lastName].filter(Boolean).join(' ') || user.username,
+      name: resolveAuthDisplayName(user),
       phoneNumber: user.phoneNumber || '',
       role: user.role,
     };
