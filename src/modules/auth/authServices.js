@@ -13,7 +13,12 @@ import PasswordVerificationToken from '../../models/PasswordResetToken.js';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import { sendVerificationSMS } from '../../utils/smsServices.js';
-import { sendVerificationEmail, sendPasswordResetEmail } from '../../utils/emailServices.js';  
+import { sendVerificationEmail, sendPasswordResetEmail } from '../../utils/emailServices.js';
+import {
+  generateUniqueAppleUsername,
+  hasRelayPrefixUsername,
+  sanitizeAppleNamePart,
+} from './appleProfileHelper.js';
 
 const generate6DigitToken = () => {
   return Math.floor(100000 + Math.random() * 900000).toString();
@@ -77,20 +82,47 @@ const googleAuth = async (googleProfile) => {
 
 const appleAuth = async (appleProfile) => {
     if (!appleProfile.email || ![true, 'true'].includes(appleProfile.email_verified)) throw httpError(401, 'A verified Apple email is required.');
+    const firstName = sanitizeAppleNamePart(appleProfile.given_name);
+    const lastName = sanitizeAppleNamePart(appleProfile.family_name);
     let user = await UserAuth.findOne({ email: appleProfile.email, isDeleted: false });
     if (!user) {
-        const username = appleProfile.email.split('@')[0].toLowerCase();
+        const username = await generateUniqueAppleUsername(
+            {
+                email: appleProfile.email,
+                firstName,
+                lastName,
+                isPrivateEmail: appleProfile.is_private_email,
+            },
+            async (candidate) => Boolean(await UserAuth.exists({ username: candidate }))
+        );
         user = new UserAuth({
             username,
             email: appleProfile.email,
-            firstName: appleProfile.given_name || '',
-            lastName: appleProfile.family_name || '',
+            firstName,
+            lastName,
             isEmailVerified: true,
             password: createOpaqueToken()
         });
         await user.save();
         await new UserProfile({ userId: user._id }).save();
         user._isNewAccount = true;
+    } else if ((!user.firstName && !user.lastName && (firstName || lastName)) || hasRelayPrefixUsername(user)) {
+        if (!user.firstName && firstName) user.firstName = firstName;
+        if (!user.lastName && lastName) user.lastName = lastName;
+        if (hasRelayPrefixUsername(user) && (firstName || lastName)) {
+            user.username = await generateUniqueAppleUsername(
+                {
+                    email: appleProfile.email,
+                    firstName: user.firstName,
+                    lastName: user.lastName,
+                    isPrivateEmail: appleProfile.is_private_email,
+                },
+                async (candidate) => Boolean(await UserAuth.exists({ username: candidate, _id: { $ne: user._id } }))
+            );
+        }
+        if (user.isModified()) {
+            await user.save();
+        }
     }
     if (user.isBan || user.isDeactivated || user.isDeleted) throw httpError(403, 'Account unavailable.');
     return user;
