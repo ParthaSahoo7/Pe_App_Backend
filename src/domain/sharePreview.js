@@ -24,7 +24,7 @@ export function resolvePublicOrigin(req) {
     .split(',')[0]
     .trim();
   const host = forwardedHost || (typeof req?.get === 'function' ? req.get('host') : '');
-  if (!host) return 'https://pe-app-backend.onrender.com';
+  if (!host) return 'https://api.musiccollisionradio.com';
   return `${proto}://${host}`;
 }
 
@@ -161,7 +161,7 @@ export function buildAppleAppSiteAssociationPayload({
       details: [
         {
           appID: appId,
-          paths: ['/share/*', '/share/media/*', '/share/radio/*', '/share/artist/*'],
+          paths: ['/share/*', '/share/media/*', '/share/radio/*', '/share/artist/*', '/share/album/*'],
         },
       ],
     },
