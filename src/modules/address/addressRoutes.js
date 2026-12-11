@@ -73,6 +73,12 @@ router.delete(
 );
 
 router.get(
+  "/zip/:zip",
+  authorizeUser,
+  addressController.lookupZip
+);
+
+router.get(
   "/default-address",
   authorizeUser,
   addressController.getDefaultAddress

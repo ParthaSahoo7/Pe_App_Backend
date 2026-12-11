@@ -5,6 +5,7 @@ import {
   validateUsBillingAddress,
   resolveAddressBilling,
   resolveOrderBilling,
+  lookupUsZipCode,
 } from '../src/utils/addressBilling.js';
 
 const shippingSample = {
@@ -133,4 +134,38 @@ test('resolveOrderBilling defaults to shipping snapshot when billingSameAsShippi
 
   assert.equal(resolved.billingSameAsShipping, true);
   assert.equal(resolved.billingAddressSnapshot.street, '742 Evergreen Terrace');
+});
+
+test('lookupUsZipCode resolves city and state and validates US ZIP format', async () => {
+  await assert.rejects(
+    () => lookupUsZipCode('123', { useCache: false }),
+    /5-digit US ZIP code/
+  );
+
+  let calls = 0;
+  const fakeFetch = async () => {
+    calls += 1;
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        places: [{ 'place name': 'Beverly Hills', 'state abbreviation': 'CA' }],
+      }),
+    };
+  };
+
+  const first = await lookupUsZipCode('90210-1234', { fetchImpl: fakeFetch, useCache: true });
+  const second = await lookupUsZipCode('90210', { fetchImpl: fakeFetch, useCache: true });
+  assert.deepEqual(first, { zip: '90210', city: 'Beverly Hills', state: 'CA', country: 'USA' });
+  assert.deepEqual(second, first);
+  assert.equal(calls, 1);
+
+  await assert.rejects(
+    () =>
+      lookupUsZipCode('00000', {
+        fetchImpl: async () => ({ ok: false, status: 404 }),
+        useCache: false,
+      }),
+    /not found/
+  );
 });
