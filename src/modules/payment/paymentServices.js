@@ -65,7 +65,7 @@ export async function orderIntent(order) {
     {
       amount: Math.round(order.totalAmount * 100),
       currency: order.currency,
-      automatic_payment_methods: { enabled: true },
+      payment_method_types: ['card'],
       metadata: { orderId: String(order._id), userId: String(order.user) },
     },
     { idempotencyKey: `order:${order._id}` }
@@ -127,7 +127,7 @@ const createPayment = async ({ userId, orderId }) => {
         type: 'merchandise',
         amount: order.totalAmount,
         currency: order.currency,
-        paymentMethod: 'automatic',
+        paymentMethod: 'card',
         status: 'pending',
       },
     },
