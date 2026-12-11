@@ -5,6 +5,8 @@ import {
   resolveChannelAndCategory,
   buildExpoPushMessage,
   summarizeCampaignRows,
+  extractExpoFailure,
+  isPermanentPushErrorCode,
 } from '../src/modules/push/pushHelpers.js';
 
 test('sanitizeHttpUrl accepts http/https and rejects unsafe schemes', () => {
@@ -118,4 +120,22 @@ test('summarizeCampaignRows computes partial deliveryRate for legacy dispatches'
   assert.equal(rows[0].deliveryRate, 80);
   assert.equal(rows[0].openRate, 50);
   assert.equal(rows[0].failedCount, 1);
+});
+
+test('extractExpoFailure and isPermanentPushErrorCode extract APNs/Expo failure diagnostics cleanly', () => {
+  assert.deepEqual(
+    extractExpoFailure({
+      status: 'error',
+      message: 'Your push notification credentials for this project are invalid.',
+      details: { error: 'InvalidCredentials' },
+    }),
+    {
+      code: 'InvalidCredentials',
+      message: 'Your push notification credentials for this project are invalid.',
+    }
+  );
+  assert.equal(isPermanentPushErrorCode('InvalidCredentials'), true);
+  assert.equal(isPermanentPushErrorCode('DeviceNotRegistered'), true);
+  assert.equal(isPermanentPushErrorCode('MessageRateExceeded'), false);
+  assert.deepEqual(extractExpoFailure({ status: 'ok', id: 'ticket-1' }), { code: '', message: '' });
 });
