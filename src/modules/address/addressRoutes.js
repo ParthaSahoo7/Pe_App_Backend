@@ -23,6 +23,8 @@ router.post(
       .notEmpty()
       .matches(/^\+?1?\d{10,15}$/)
       .withMessage("Invalid phone number format"),
+    check("billingSameAsShipping").optional().isBoolean(),
+    check("billingAddress").optional().isObject(),
   ],
   authorizeUser,
   addressController.addAddress
@@ -57,6 +59,8 @@ router.put(
     check("name").optional().isString().trim(),
     check("deliveryInstructions").optional().isString(),
     check("isDefault").optional().isBoolean(),
+    check("billingSameAsShipping").optional().isBoolean(),
+    check("billingAddress").optional().isObject(),
   ],
   authorizeUser,
   addressController.updateAddress

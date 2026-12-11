@@ -27,6 +27,8 @@ async function notifyOrderConfirmedEmail(orderDoc) {
       totalAmount: orderDoc.totalAmount,
       currency: orderDoc.currency || 'usd',
       shippingAddress: orderDoc.addressSnapshot,
+      billingAddress: orderDoc.billingAddressSnapshot,
+      billingSameAsShipping: orderDoc.billingSameAsShipping,
       placedAt: orderDoc.paidAt || orderDoc.createdAt || new Date(),
     });
   } catch (err) {

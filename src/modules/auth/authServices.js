@@ -70,6 +70,8 @@ const googleAuth = async (googleProfile) => {
             firstName: googleProfile.given_name,
             lastName: googleProfile.family_name,
             isEmailVerified: true,
+            authProvider: 'google',
+            hasPassword: false,
             password: createOpaqueToken()
         });
         await user.save();
@@ -101,6 +103,8 @@ const appleAuth = async (appleProfile) => {
             firstName,
             lastName,
             isEmailVerified: true,
+            authProvider: 'apple',
+            hasPassword: false,
             password: createOpaqueToken()
         });
         await user.save();

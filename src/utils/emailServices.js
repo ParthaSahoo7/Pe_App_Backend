@@ -538,6 +538,8 @@ function renderOrderConfirmationEmail({
   totalAmount = 71.99,
   currency = 'usd',
   shippingAddress,
+  billingAddress,
+  billingSameAsShipping,
   placedAt = new Date().toISOString(),
   brandName = BRAND_NAME,
   supportEmail = '',
@@ -559,7 +561,11 @@ function renderOrderConfirmationEmail({
   const computedTotalLabel = formatMoneyAmount({ amountDollars: totalAmount, currency });
   const addr = shippingAddress && typeof shippingAddress === 'object' ? shippingAddress : null;
   const addressLine = addr
-    ? [addr.line1, addr.city, addr.state, addr.postalCode, addr.country].filter(Boolean).join(', ')
+    ? [addr.street || addr.line1, addr.city, addr.state, addr.postalCode, addr.country].filter(Boolean).join(', ')
+    : '';
+  const billAddr = billingAddress && typeof billingAddress === 'object' ? billingAddress : null;
+  const billingLine = billAddr
+    ? [billAddr.street || billAddr.line1, billAddr.city, billAddr.state, billAddr.postalCode, billAddr.country].filter(Boolean).join(', ')
     : '';
 
   const details = [
@@ -578,6 +584,12 @@ function renderOrderConfirmationEmail({
       : null,
     { label: 'Total Paid', value: computedTotalLabel },
     addressLine ? { label: 'Ship To', value: addressLine } : null,
+    billingLine
+      ? {
+          label: 'Bill To',
+          value: billingSameAsShipping !== false ? `${billingLine} (Same as shipping)` : billingLine,
+        }
+      : null,
     { label: 'Order Date', value: formatReadableDate(placedAt) },
   ].filter(Boolean);
 

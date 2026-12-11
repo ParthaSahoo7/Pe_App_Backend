@@ -20,5 +20,7 @@ export function publicUser(user) {
     phoneNumber: user.phoneNumber || '',
     role: user.role,
     isEmailVerified: user.isEmailVerified,
+    authProvider: user.authProvider || 'email',
+    hasPassword: user.hasPassword !== false,
   };
 }

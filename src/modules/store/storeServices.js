@@ -25,6 +25,7 @@ import {
 } from './courierService.js';
 import { loadStoreSettings, quoteOrder } from './taxService.js';
 import { sendOrderFulfillmentEmail } from '../../utils/emailServices.js';
+import { resolveOrderBilling } from '../../utils/addressBilling.js';
 
 const fields = (data) =>
   Object.fromEntries(
@@ -260,7 +261,7 @@ const quoteCart = async (user, { addressId, couponCode } = {}) => {
   };
 };
 
-const checkout = async (user, { addressId, checkoutKey, couponCode }) => {
+const checkout = async (user, { addressId, checkoutKey, couponCode, billingSameAsShipping, billingAddress }) => {
   if (!/^[a-zA-Z0-9_-]{16,100}$/.test(checkoutKey || '')) {
     throw httpError(400, 'A valid checkout key is required.');
   }
@@ -297,6 +298,11 @@ const checkout = async (user, { addressId, checkoutKey, couponCode }) => {
       if (!address || !['USA', 'US'].includes(String(address.country || '').toUpperCase())) {
         throw httpError(400, 'Choose a US delivery address.');
       }
+      const billingResolved = resolveOrderBilling({
+        shippingAddress: address,
+        billingSameAsShipping,
+        billingAddress,
+      });
       const cart = await Cart.findOne({ user }).populate('items.product').session(session);
       const items = orderLines(cart?.items || []);
       for (const item of items) {
@@ -351,6 +357,8 @@ const checkout = async (user, { addressId, checkoutKey, couponCode }) => {
             taxCalculationId: calculationId,
             totalAmount,
             addressSnapshot: address,
+            billingSameAsShipping: billingResolved.billingSameAsShipping,
+            billingAddressSnapshot: billingResolved.billingAddressSnapshot,
             reservationExpiresAt: new Date(Date.now() + reservationMinutes * 60_000),
             trackingEvents: [
               {

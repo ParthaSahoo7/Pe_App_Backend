@@ -33,6 +33,15 @@ const UserAuthSchema = new mongoose.Schema(
       type: String,
       required: true,
     },
+    authProvider: {
+      type: String,
+      enum: ['email', 'google', 'apple'],
+      default: 'email',
+    },
+    hasPassword: {
+      type: Boolean,
+      default: true,
+    },
     role: {
       type: String,
       enum: ['user', 'admin', 'artist'],
