@@ -8,3 +8,4 @@ router.post('/store-notifications/google', action(async (req,res) => { await goo
 router.get('/billing/account', authorizeUser, action(async (req,res) => res.json({ data: { accountId: await billingAccount(req.user.userId) } })));
 router.post('/purchases/verify', authorizeUser, action(async (req,res) => res.json({ data: await verifyPurchase(req.user.userId, req.body) })));
 export default router;
+
