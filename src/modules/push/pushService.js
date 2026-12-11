@@ -13,6 +13,8 @@ import {
   sanitizeHttpUrl,
   resolveChannelAndCategory,
   buildExpoPushMessage,
+  extractExpoFailure,
+  isPermanentPushErrorCode,
 } from './pushHelpers.js';
 
 const preference = (category) => {
@@ -296,7 +298,10 @@ async function expo(path, body) {
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(15000),
   });
-  if (!response.ok) throw new Error('Push provider unavailable');
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '');
+    throw new Error(`Push provider unavailable (${response.status})${errText ? `: ${errText.slice(0, 200)}` : ''}`);
+  }
   const result = await response.json();
   if (!result.data) throw new Error('Invalid push response');
   return result.data;
@@ -344,20 +349,52 @@ export async function deliverPushes() {
               nextAttempt: new Date(Date.now() + 180000),
               ...(job.status === 'receipt' ? {} : { attempts: 0 }),
             },
+            $unset: { lastErrorCode: '', lastError: '' },
           }
         );
       } else if (receipt?.details?.error === 'DeviceNotRegistered') {
+        const failure = extractExpoFailure(receipt);
+        console.warn('[pushService] Push device not registered:', {
+          eventKey: job.eventKey,
+          deliveryId: String(job._id),
+          message: failure.message,
+        });
         await Device.deleteOne({ token: job.token });
-        await Delivery.updateOne({ _id: job.id }, { $set: { status: 'failed' } });
+        await Delivery.updateOne(
+          { _id: job.id },
+          { $set: { status: 'failed', lastErrorCode: failure.code || 'DeviceNotRegistered', lastError: failure.message } }
+        );
       } else if (job.status === 'receipt' && !receipt) {
         await Delivery.updateOne({ _id: job.id }, { $set: { status: 'receipt', nextAttempt: new Date(Date.now() + 180000) } });
       } else {
-        throw new Error('Push delivery rejected');
+        const failure = extractExpoFailure(receipt);
+        const err = new Error(failure.message || 'Push delivery rejected');
+        err.errorCode = failure.code;
+        err.permanent = isPermanentPushErrorCode(failure.code);
+        throw err;
       }
-    } catch {
+    } catch (err) {
+      const errorCode = typeof err?.errorCode === 'string' ? err.errorCode : '';
+      const errorMsg = String(err?.message || 'Push delivery rejected').slice(0, 500);
+      const permanentFailure = Boolean(err?.permanent) || job.attempts >= 4;
+      console.warn('[pushService] Push delivery error:', {
+        eventKey: job.eventKey,
+        deliveryId: String(job._id),
+        stage: job.status,
+        attempt: job.attempts,
+        errorCode,
+        error: errorMsg,
+      });
       await Delivery.updateOne(
         { _id: job.id },
-        { $set: { status: job.attempts >= 4 ? 'failed' : job.status, nextAttempt: new Date(Date.now() + 60000 * 2 ** job.attempts) } }
+        {
+          $set: {
+            status: permanentFailure ? 'failed' : job.status,
+            lastErrorCode: errorCode,
+            lastError: errorMsg,
+            nextAttempt: new Date(Date.now() + 60000 * 2 ** job.attempts),
+          },
+        }
       );
     }
   }

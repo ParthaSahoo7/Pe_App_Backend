@@ -2573,7 +2573,7 @@ router.get('/broadcasts/:eventKey/details', action(async (req, res) => {
       .sort({ openedAt: -1, updatedAt: -1 })
       .limit(120)
       .select(
-        'userId token status attempts ticketId openedAt createdAt updatedAt title subtitle body imageUrl ctaLabel category channelId categoryId data'
+        'userId token status attempts ticketId lastErrorCode lastError openedAt createdAt updatedAt title subtitle body imageUrl ctaLabel category channelId categoryId data'
       )
       .lean(),
   ]);
@@ -2717,6 +2717,8 @@ router.get('/broadcasts/:eventKey/details', action(async (req, res) => {
       tokenPreview: d.token ? `${d.token.slice(0, 22)}...${d.token.slice(-6)}` : '',
       status: d.status,
       attempts: d.attempts || 0,
+      lastErrorCode: d.lastErrorCode || '',
+      lastError: d.lastError || '',
       openedAt: d.openedAt || null,
       sentAt: d.updatedAt || d.createdAt,
       createdAt: d.createdAt,
