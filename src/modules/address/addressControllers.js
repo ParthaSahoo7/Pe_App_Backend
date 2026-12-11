@@ -2,6 +2,7 @@ import { validationResult } from 'express-validator';
 import addressService from './addressServices.js';
 import { successResponse, errorResponse } from '../../utils/responseTemplate.js';
 import { createRequestLogger } from '../../utils/requestLogger.js';
+import { lookupUsZipCode } from '../../utils/addressBilling.js';
 
 const addAddress = async (req, res) => {
   const log = createRequestLogger(req);
@@ -146,6 +147,20 @@ const setDefaultAddress = async (req, res) => {
   }
 };
 
+const lookupZip = async (req, res) => {
+  const log = createRequestLogger(req);
+  try {
+    const result = await lookupUsZipCode(req.params.zip);
+    return res.status(200).json(successResponse(result, 'US ZIP resolved.'));
+  } catch (error) {
+    const status = error.status || 500;
+    log.warn(`ZIP lookup error: ${error.message}`, { zip: req.params.zip, status });
+    return res.status(status).json(errorResponse({
+      message: error.message || 'Could not look up ZIP code.',
+    }, status));
+  }
+};
+
 export default {
   addAddress,
   getAddresses,
@@ -153,5 +168,6 @@ export default {
   deleteAddress,
   getAddressById,
   getDefaultAddress,
-  setDefaultAddress
+  setDefaultAddress,
+  lookupZip,
 };

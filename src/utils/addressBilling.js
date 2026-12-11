@@ -3,6 +3,59 @@ import { httpError } from './security.js';
 const US_STATE_RE = /^[A-Z]{2}$/;
 const US_ZIP_RE = /^\d{5}(-\d{4})?$/;
 const US_PHONE_RE = /^\+?1?\d{10,15}$/;
+const ZIP_CACHE = new Map();
+const MAX_ZIP_CACHE = 5000;
+
+export async function lookupUsZipCode(rawZip, { fetchImpl = globalThis.fetch, useCache = true } = {}) {
+  const match = String(rawZip || '').trim().match(/^(\d{5})(?:-\d{4})?$/);
+  if (!match) {
+    throw httpError(400, 'Enter a valid 5-digit US ZIP code.');
+  }
+  const zip5 = match[1];
+  if (useCache && ZIP_CACHE.has(zip5)) {
+    return ZIP_CACHE.get(zip5);
+  }
+  if (typeof fetchImpl !== 'function') {
+    throw httpError(503, 'ZIP lookup service unavailable.');
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3500);
+  try {
+    const res = await fetchImpl(`https://api.zippopotam.us/us/${zip5}`, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (res.status === 404) {
+      throw httpError(404, 'US ZIP code not found.');
+    }
+    if (!res.ok) {
+      throw httpError(502, 'Could not verify US ZIP code right now.');
+    }
+    const payload = await res.json();
+    const place = Array.isArray(payload?.places) ? payload.places[0] : null;
+    const city = String(place?.['place name'] || '').trim();
+    const state = String(place?.['state abbreviation'] || '').trim().toUpperCase();
+    if (!city || !US_STATE_RE.test(state)) {
+      throw httpError(404, 'US ZIP code not found.');
+    }
+
+    const result = { zip: zip5, city, state, country: 'USA' };
+    if (useCache) {
+      if (ZIP_CACHE.size >= MAX_ZIP_CACHE) {
+        const firstKey = ZIP_CACHE.keys().next().value;
+        ZIP_CACHE.delete(firstKey);
+      }
+      ZIP_CACHE.set(zip5, result);
+    }
+    return result;
+  } catch (err) {
+    if (err?.status) throw err;
+    throw httpError(504, 'ZIP lookup timed out. Enter city and state manually.');
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export function coerceSameAsShipping(value, defaultValue = true) {
   if (value === undefined || value === null) return defaultValue;
