@@ -38,6 +38,6 @@ export async function completeReset(email, resetToken, password) {
   const hashedPassword = await argon2.hash(password);
   const grant = await ResetGrant.findOneAndDelete({ userId: user._id, tokenHash: hashSecret(resetToken), expiresAt: { $gt: new Date() } });
   if (!grant) throw httpError(400, 'Invalid or expired reset token.');
-  await User.updateOne({ _id: user._id }, { $set: { password: hashedPassword }, $inc: { tokenVersion: 1 } });
+  await User.updateOne({ _id: user._id }, { $set: { password: hashedPassword, hasPassword: true }, $inc: { tokenVersion: 1 } });
   await ResetGrant.deleteMany({ userId: user._id });
 }

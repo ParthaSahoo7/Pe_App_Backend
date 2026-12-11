@@ -52,6 +52,8 @@ const schema = new mongoose.Schema(
     couponCode: String,
     currency: { type: String, default: 'usd' },
     addressSnapshot: { type: mongoose.Schema.Types.Mixed, required: true },
+    billingSameAsShipping: { type: Boolean, default: true },
+    billingAddressSnapshot: { type: mongoose.Schema.Types.Mixed },
     status: {
       type: String,
       enum: [

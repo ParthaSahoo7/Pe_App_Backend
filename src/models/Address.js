@@ -25,6 +25,18 @@ const AddressSchema = new Schema({
     match: [/^\+?1?\d{10,15}$/, 'Invalid phone number']
   },
   deliveryInstructions: { type: String },          // Optional delivery notes
+  billingSameAsShipping: { type: Boolean, default: true },
+  billingAddress: {
+    name: { type: String, trim: true, default: '' },
+    street: { type: String, trim: true, default: '' },
+    street2: { type: String, trim: true, default: '' },
+    landmark: { type: String, trim: true, default: '' },
+    city: { type: String, trim: true, default: '' },
+    state: { type: String, uppercase: true, trim: true, default: '' },
+    postalCode: { type: String, trim: true, default: '' },
+    country: { type: String, trim: true, default: 'USA' },
+    phoneNumber: { type: String, trim: true, default: '' },
+  },
   isDefault: { type: Boolean, default: false },
   isDeleted: { type: Boolean, default: false },
   user: {

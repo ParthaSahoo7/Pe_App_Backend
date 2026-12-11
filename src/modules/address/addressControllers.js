@@ -24,9 +24,10 @@ const addAddress = async (req, res) => {
     return res.status(201).json(successResponse(newAddress, 'Address added successfully.'));
   } catch (error) {
     log.error(`Error adding address: ${error.message}`);
-    return res.status(500).json(errorResponse({
-      message: 'Failed to add address. Please try again.',
-    }, 500));
+    const status = error.status || 500;
+    return res.status(status).json(errorResponse({
+      message: error.status ? error.message : 'Failed to add address. Please try again.',
+    }, status));
   }
 };
 

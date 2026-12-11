@@ -51,6 +51,8 @@ export const getProfile = async (req, res) => {
     role: auth.role,
     isEmailVerified: auth.isEmailVerified,
     isPhoneVerified: auth.isPhoneVerified,
+    authProvider: auth.authProvider || 'email',
+    hasPassword: auth.hasPassword !== false,
     bio: profile?.bio || '',
     avatarUrl,
     loyaltyPoints: profile?.loyaltyPoints || 100,
@@ -164,6 +166,9 @@ export const changePassword = async (req, res) => {
   if (!user || user.isDeleted) {
     throw httpError(404, 'Account not found.');
   }
+  if (user.hasPassword === false) {
+    throw httpError(400, 'Password change is not available for Google or Apple sign-in accounts.');
+  }
 
   const matches = await user.matchPassword(currentPassword);
   if (!matches) {
@@ -171,6 +176,7 @@ export const changePassword = async (req, res) => {
   }
 
   user.password = newPassword;
+  user.hasPassword = true;
   user.tokenVersion = (user.tokenVersion ?? 0) + 1;
   await user.save();
 

@@ -249,6 +249,8 @@ const login = async (req, res) => {
           email: user.email,
           username: user.username,
           isEmailVerified: user.isEmailVerified,
+          authProvider: user.authProvider || 'email',
+          hasPassword: user.hasPassword !== false,
           token,
         },
         "Login successful."
@@ -448,6 +450,8 @@ const verifyEmail = async (req, res) => {
           email: user.email,
           username: user.username,
           isEmailVerified: user.isEmailVerified,
+          authProvider: user.authProvider || 'email',
+          hasPassword: user.hasPassword !== false,
           token,
         },
         "Email verified successfully. You're now logged in."
@@ -530,6 +534,8 @@ const googleAuth = async (req, res) => {
       name: resolveAuthDisplayName(user),
       phoneNumber: user.phoneNumber || '',
       role: user.role,
+      authProvider: user.authProvider || 'email',
+      hasPassword: user.hasPassword !== false,
     };
 
     log.info(`Google auth successful for: ${sanitizedUser.email}`);
@@ -620,6 +626,8 @@ const appleAuth = async (req, res) => {
       name: resolveAuthDisplayName(user),
       phoneNumber: user.phoneNumber || '',
       role: user.role,
+      authProvider: user.authProvider || 'email',
+      hasPassword: user.hasPassword !== false,
     };
 
     log.info(`Apple auth successful for: ${sanitizedUser.email}`);

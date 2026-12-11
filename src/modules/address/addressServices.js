@@ -1,10 +1,14 @@
 import Address from './../../models/Address.js';
 import { successResponse, errorResponse } from '../../utils/responseTemplate.js';
+import { resolveAddressBilling } from '../../utils/addressBilling.js';
 
-const allowedAddress = data => Object.fromEntries(['street','street2','landmark','deliveryInstructions','city','state','postalCode','country','isDefault','name','phoneNumber'].filter(k=>data[k]!==undefined).map(k=>[k,data[k]]));
+const allowedAddress = data => Object.fromEntries(['street','street2','landmark','deliveryInstructions','city','state','postalCode','country','isDefault','name','phoneNumber','billingSameAsShipping','billingAddress'].filter(k=>data[k]!==undefined).map(k=>[k,data[k]]));
 
 const addAddress = async (userId, addressData, log) => {
     addressData = allowedAddress(addressData);
+    const billingResolved = resolveAddressBilling(addressData, null);
+    addressData.billingSameAsShipping = billingResolved.billingSameAsShipping;
+    addressData.billingAddress = billingResolved.billingAddress;
     log.info('Adding new address', { userId, addressData });
 
     try {
@@ -30,6 +34,7 @@ const addAddress = async (userId, addressData, log) => {
         return savedAddress;
     } catch (error) {
         log.error('Error adding address', { error: error.message });
+        if (error.status) throw error;
         throw new Error('Failed to add address. Please try again.');
     }
 };
@@ -50,6 +55,16 @@ const updateAddress = async (userId, addressId, addressData, log) => {
     addressData = allowedAddress(addressData);
     log.info('Updating address', { userId, addressId, addressData });
     try {
+        const existing = await Address.findOne({ _id: addressId, user: userId }).lean();
+        if (!existing) {
+            log.warn('Address not found or does not belong to user', { addressId, userId });
+            throw new Error('Address not found or does not belong to user.');
+        }
+
+        const billingResolved = resolveAddressBilling(addressData, existing);
+        addressData.billingSameAsShipping = billingResolved.billingSameAsShipping;
+        addressData.billingAddress = billingResolved.billingAddress;
+
         // If updating to set as default, clear other defaults
         if (addressData.isDefault) {
             await Address.updateMany(
@@ -71,6 +86,7 @@ const updateAddress = async (userId, addressId, addressData, log) => {
         return address;
     } catch (error) {
         log.error('Error updating address', { error: error.message });
+        if (error.status) throw error;
         throw new Error('Failed to update address. Please try again.');
     }
 };

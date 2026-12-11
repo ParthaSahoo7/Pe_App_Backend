@@ -185,6 +185,8 @@ const checkoutController = async (req, res) => {
       addressId: req.body.addressId,
       checkoutKey: req.headers['idempotency-key'],
       couponCode: req.body.couponCode,
+      billingSameAsShipping: req.body.billingSameAsShipping,
+      billingAddress: req.body.billingAddress,
     });
     if (!order) {
       log.warn("Cart is empty for user", { userId: req.user.userId });
