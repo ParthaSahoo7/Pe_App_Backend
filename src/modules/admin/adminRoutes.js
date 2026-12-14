@@ -41,6 +41,11 @@ import {
 } from '../../utils/emailServices.js';
 import { buildAdminEmailRegistry, getEmailScenarioById } from './emailRegistry.js';
 import { recalculateProductRating } from '../store/storeServices.js';
+import {
+  getAdminOrderInvoice,
+  emailOrderInvoice,
+  sendInvoiceHttpResponse,
+} from '../store/invoiceService.js';
 import { escapeRegex, sanitizeCsvCell } from './analyticsHelpers.js';
 import {
   buildAdminUsersFilter,
@@ -1616,6 +1621,20 @@ router.get('/orders/:id', action(async (req, res) => {
     .lean();
   if (!order) throw httpError(404, 'Order not found.');
   res.json({ data: order });
+}));
+
+router.get('/orders/:id/invoice', action(async (req, res) => {
+  const { invoice } = await getAdminOrderInvoice({ orderId: req.params.id });
+  return sendInvoiceHttpResponse(res, invoice, {
+    format: req.query.format || 'json',
+    autoprint: req.query.autoprint === '1' || req.query.autoprint === 'true',
+  });
+}));
+
+router.post('/orders/:id/send-invoice', action(async (req, res) => {
+  const { order } = await getAdminOrderInvoice({ orderId: req.params.id });
+  const result = await emailOrderInvoice({ order });
+  res.json({ data: result, message: `Invoice sent to ${result.sentTo}` });
 }));
 
 router.patch('/orders/:id', action(async (req, res) => {

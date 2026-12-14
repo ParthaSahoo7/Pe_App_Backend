@@ -522,6 +522,7 @@ function renderAccountDeletedEmail({
 function renderOrderConfirmationEmail({
   customerName = 'Aria Listener',
   orderId = 'MCR-20489',
+  invoiceNumber = '',
   items = [
     {
       title: 'Midnight Collision Heavyweight Hoodie',
@@ -569,6 +570,7 @@ function renderOrderConfirmationEmail({
     : '';
 
   const details = [
+    invoiceNumber ? { label: 'Invoice Number', value: invoiceNumber } : null,
     { label: 'Order Number', value: `#${shortOrderId}` },
     Number.isFinite(Number(subtotalCents))
       ? { label: 'Subtotal', value: formatMoneyAmount({ amountCents: subtotalCents, currency }) }
@@ -629,6 +631,7 @@ function renderOrderConfirmationEmail({
 function renderOrderFulfillmentEmail({
   customerName = 'Aria Listener',
   orderId = 'MCR-20489',
+  invoiceNumber = '',
   status = 'shipped',
   carrier = 'UPS',
   trackingNumber = '1Z999AA10123456784',
@@ -688,6 +691,7 @@ function renderOrderFulfillmentEmail({
             };
 
   const details = [
+    invoiceNumber ? { label: 'Invoice Number', value: invoiceNumber } : null,
     { label: 'Order Number', value: `#${shortOrderId}` },
     { label: 'Fulfillment Status', value: meta.badge },
     carrier ? { label: 'Carrier', value: carrier } : null,

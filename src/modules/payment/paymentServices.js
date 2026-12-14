@@ -5,20 +5,24 @@ import Order from '../../models/Order.js';
 import UserAuth from '../../models/UserAuth.js';
 import WebhookEvent from '../../models/WebhookEvent.js';
 import { releaseInventory } from '../store/storeServices.js';
+import { buildInvoiceNumber } from '../../domain/invoice.js';
 import { httpError } from '../../utils/security.js';
 import {
   sendOrderConfirmationEmail,
   sendOrderRefundEmail,
 } from '../../utils/emailServices.js';
 
-async function notifyOrderConfirmedEmail(orderDoc) {
+export async function notifyOrderConfirmedEmail(orderDoc) {
   if (!orderDoc?.user) return;
   try {
-    const customer = await UserAuth.findById(orderDoc.user).select('email username firstName').lean();
+    const userId = orderDoc.user?._id || orderDoc.user;
+    const customer = await UserAuth.findById(userId).select('email username firstName').lean();
     if (!customer?.email) return;
+    const invoiceNumber = orderDoc.invoiceNumber || buildInvoiceNumber(orderDoc);
     await sendOrderConfirmationEmail(customer.email, {
       customerName: customer.firstName || customer.username || 'Listener',
       orderId: String(orderDoc._id),
+      invoiceNumber,
       items: orderDoc.items || [],
       subtotalCents: orderDoc.subtotalCents,
       shippingCents: orderDoc.shippingCents,
@@ -87,17 +91,24 @@ async function markPaymentAndOrderPaid(payment, session) {
   }
   payment.status = 'succeeded';
   await payment.save({ session });
+  const paidAt = new Date();
+  const invoiceNumber = buildInvoiceNumber({ ...order.toObject(), paidAt });
   const updated = await Order.findOneAndUpdate(
     { _id: payment.orderId, status: 'pending', inventoryReleased: false },
     {
-      $set: { status: 'paid', paidAt: new Date() },
+      $set: {
+        status: 'paid',
+        paidAt,
+        invoiceNumber: order.invoiceNumber || invoiceNumber,
+        invoiceIssuedAt: order.invoiceIssuedAt || paidAt,
+      },
       $push: {
         trackingEvents: {
           status: 'paid',
           title: 'Payment Confirmed',
-          description: 'Payment confirmed and queued for fulfillment.',
+          description: `Payment confirmed (${order.invoiceNumber || invoiceNumber}) and queued for fulfillment.`,
           source: 'system',
-          timestamp: new Date(),
+          timestamp: paidAt,
         },
       },
     },

@@ -1,6 +1,13 @@
 import { validationResult } from "express-validator";
 import storeService from "./storeServices.js";
 import {
+  getCustomerOrderInvoice,
+  createSignedInvoiceLink,
+  getOrderInvoiceBySignedToken,
+  emailOrderInvoice,
+  sendInvoiceHttpResponse,
+} from "./invoiceService.js";
+import {
   successResponse,
   errorResponse,
 } from "../../utils/responseTemplate.js";
@@ -329,6 +336,59 @@ const courierWebhookController = async (req, res) => {
   }
 };
 
+const getOrderInvoiceController = async (req, res) => {
+  try {
+    const { invoice } = await getCustomerOrderInvoice({
+      orderId: req.params.orderId,
+      userId: req.user.userId,
+    });
+    return sendInvoiceHttpResponse(res, invoice, {
+      format: req.query.format || "json",
+      autoprint: req.query.autoprint === "1" || req.query.autoprint === "true",
+    });
+  } catch (error) {
+    return res.status(error.status || 500).json(errorResponse({ message: error.message }, error.status || 500));
+  }
+};
+
+const createOrderInvoiceLinkController = async (req, res) => {
+  try {
+    const data = await createSignedInvoiceLink({
+      orderId: req.params.orderId,
+      userId: req.user.userId,
+      req,
+    });
+    return res.status(200).json(successResponse(data, "Invoice link created", 200));
+  } catch (error) {
+    return res.status(error.status || 500).json(errorResponse({ message: error.message }, error.status || 500));
+  }
+};
+
+const viewSignedOrderInvoiceController = async (req, res) => {
+  try {
+    const { invoice } = await getOrderInvoiceBySignedToken(req.params.token);
+    return sendInvoiceHttpResponse(res, invoice, {
+      format: req.query.format || "pdf",
+      autoprint: req.query.autoprint === "1" || req.query.autoprint === "true",
+    });
+  } catch (error) {
+    return res.status(error.status || 401).json(errorResponse({ message: error.message }, error.status || 401));
+  }
+};
+
+const sendOrderInvoiceEmailController = async (req, res) => {
+  try {
+    const { order } = await getCustomerOrderInvoice({
+      orderId: req.params.orderId,
+      userId: req.user.userId,
+    });
+    const result = await emailOrderInvoice({ order });
+    return res.status(200).json(successResponse(result, "Invoice email sent", 200));
+  } catch (error) {
+    return res.status(error.status || 500).json(errorResponse({ message: error.message }, error.status || 500));
+  }
+};
+
 export default {
   createProductController,
   updateProductController,
@@ -344,6 +404,10 @@ export default {
   courierWebhookController,
   getOrderHistoryController,
   getOrderByIdController,
+  getOrderInvoiceController,
+  createOrderInvoiceLinkController,
+  viewSignedOrderInvoiceController,
+  sendOrderInvoiceEmailController,
   cancelOrderController,
   validateCouponController,
   getCouponsController,
