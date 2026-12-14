@@ -76,6 +76,8 @@ const schema = new mongoose.Schema(
     taxReversalId: String,
     reservationExpiresAt: Date,
     stripePaymentIntentId: String,
+    invoiceNumber: { type: String, index: true },
+    invoiceIssuedAt: Date,
     courierProvider: { type: String, default: 'manual' },
     courierShipmentId: String,
     shippingLabelUrl: String,

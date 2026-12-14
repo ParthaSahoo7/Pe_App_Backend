@@ -110,6 +110,29 @@ router.get(
   authorizeUser,
   storeController.getOrderByIdController
 );
+// get order invoice (JSON, HTML, or PDF via ?format=json|html|pdf)
+router.get(
+  '/order/:orderId/invoice',
+  authorizeUser,
+  storeController.getOrderInvoiceController
+);
+// create signed short-lived invoice download/view URL for browser/system share
+router.post(
+  '/order/:orderId/invoice-link',
+  authorizeUser,
+  storeController.createOrderInvoiceLinkController
+);
+// email invoice/receipt to customer
+router.post(
+  '/order/:orderId/send-invoice',
+  authorizeUser,
+  storeController.sendOrderInvoiceEmailController
+);
+// signed invoice viewer (no auth header required; short-lived JWT-scoped link)
+router.get(
+  '/invoice/:token',
+  storeController.viewSignedOrderInvoiceController
+);
 // cancel order
 router.post(
   '/order/:orderId/cancel',
