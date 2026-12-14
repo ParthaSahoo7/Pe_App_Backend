@@ -97,6 +97,29 @@ export function buildExpoPushMessage(job) {
   return message;
 }
 
+const PERMANENT_EXPO_ERRORS = new Set([
+  'DeviceNotRegistered',
+  'InvalidCredentials',
+  'MismatchSenderId',
+  'MessageTooBig',
+]);
+
+/**
+ * Extract structured error code and human-readable message from an Expo Push ticket or receipt.
+ */
+export function extractExpoFailure(receipt) {
+  if (!receipt || receipt.status === 'ok') {
+    return { code: '', message: '' };
+  }
+  const code = String(receipt?.details?.error || '').trim();
+  const message = String(receipt?.message || code || 'Push delivery rejected').trim().slice(0, 500);
+  return { code, message };
+}
+
+export function isPermanentPushErrorCode(code = '') {
+  return PERMANENT_EXPO_ERRORS.has(String(code || '').trim());
+}
+
 /**
  * Merge persisted broadcast campaigns with live delivery telemetry into compact campaign analytics rows.
  */

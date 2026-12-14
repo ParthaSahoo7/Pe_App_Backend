@@ -288,6 +288,10 @@ const completeUpload = async (userId, { uploadId, key, title, description, type,
   media.mediaConvertJobId = job.Job.Id;
   await media.save();
 
+  void import('./ingestScheduler.js')
+    .then(({ scheduleIngestCheck }) => scheduleIngestCheck({ delayMs: 25000 }))
+    .catch(() => {});
+
   log.info(`MediaConvert job created: ${job.Job.Id}`);
   return media;
 };

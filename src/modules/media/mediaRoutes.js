@@ -7,8 +7,49 @@ import express from 'express';
 import { check } from 'express-validator';
 import authorizeUser, { requireRole } from '../../middlewares/authorizeUser.js';
 import mediaController from './mediaControllers.js';
+import Media from '../../models/Media.js';
+import { reconcileMedia } from './ingestService.js';
+import { emitToAdmins } from '../../realtime/socketServer.js';
+import {
+  normalizeMediaConvertWebhookPayload,
+  verifyWebhookSecret,
+} from '../../realtime/realtimeHelpers.js';
 
 const router = express.Router();
+
+// Signed webhook for AWS EventBridge / MediaConvert job completion events
+router.post('/mediaconvert-webhook', async (req, res, next) => {
+  try {
+    if (!verifyWebhookSecret(req.headers, process.env.MEDIA_CONVERT_WEBHOOK_SECRET || '')) {
+      return res.status(401).json({ message: 'Unauthorized webhook request.', code: 'INVALID_WEBHOOK_SECRET' });
+    }
+    const parsed = normalizeMediaConvertWebhookPayload(req.body);
+    if (!parsed) {
+      return res.status(400).json({ message: 'Invalid MediaConvert webhook payload.', code: 'INVALID_PAYLOAD' });
+    }
+
+    const media = await Media.findOne({ mediaConvertJobId: parsed.jobId }).select('_id transcodingStatus');
+    if (!media) {
+      return res.json({ data: { handled: false, jobId: parsed.jobId } });
+    }
+
+    if (parsed.status === 'completed' || parsed.status === 'failed') {
+      await reconcileMedia(media._id);
+    } else if (parsed.status === 'processing' && media.transcodingStatus === 'pending') {
+      media.transcodingStatus = 'processing';
+      await media.save();
+      emitToAdmins('media:transcode', {
+        mediaId: String(media._id),
+        transcodingStatus: 'processing',
+        timestamp: Date.now(),
+      });
+    }
+
+    return res.json({ data: { handled: true, mediaId: String(media._id), status: parsed.status } });
+  } catch (err) {
+    return next(err);
+  }
+});
 
 router.post(
   '/initiate-upload', 

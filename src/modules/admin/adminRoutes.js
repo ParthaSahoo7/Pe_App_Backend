@@ -1366,6 +1366,18 @@ router.post('/media/:id/retry-transcode', action(async (req, res) => {
     media.mediaConvertJobId = jobResult?.Job?.Id || null;
     media.transcodingStatus = 'processing';
     await media.save();
+    void import('../../realtime/socketServer.js')
+      .then(({ emitToAdmins }) =>
+        emitToAdmins('media:transcode', {
+          mediaId: String(media._id),
+          transcodingStatus: 'processing',
+          timestamp: Date.now(),
+        })
+      )
+      .catch(() => {});
+    void import('../media/ingestScheduler.js')
+      .then(({ scheduleIngestCheck }) => scheduleIngestCheck({ delayMs: 25000 }))
+      .catch(() => {});
   } catch (err) {
     if (process.env.AWS_S3_BUCKET && process.env.AWS_MEDIACONVERT_ROLE) {
       throw httpError(500, `Failed to submit MediaConvert job: ${err.message}`);
@@ -2573,7 +2585,7 @@ router.get('/broadcasts/:eventKey/details', action(async (req, res) => {
       .sort({ openedAt: -1, updatedAt: -1 })
       .limit(120)
       .select(
-        'userId token status attempts ticketId openedAt createdAt updatedAt title subtitle body imageUrl ctaLabel category channelId categoryId data'
+        'userId token status attempts ticketId lastErrorCode lastError openedAt createdAt updatedAt title subtitle body imageUrl ctaLabel category channelId categoryId data'
       )
       .lean(),
   ]);
@@ -2717,6 +2729,8 @@ router.get('/broadcasts/:eventKey/details', action(async (req, res) => {
       tokenPreview: d.token ? `${d.token.slice(0, 22)}...${d.token.slice(-6)}` : '',
       status: d.status,
       attempts: d.attempts || 0,
+      lastErrorCode: d.lastErrorCode || '',
+      lastError: d.lastError || '',
       openedAt: d.openedAt || null,
       sentAt: d.updatedAt || d.createdAt,
       createdAt: d.createdAt,
@@ -2837,6 +2851,9 @@ router.post('/broadcast', action(async (req, res) => {
       scheduledAt: scheduledDate,
       createdBy: req.user.userId,
     });
+    void import('../push/pushScheduler.js')
+      .then(({ scheduleNextPushWakeup }) => scheduleNextPushWakeup())
+      .catch(() => {});
     await audited(req, 'push.schedule', eventKey, ['title', 'body', 'scheduledAt', 'segment'], async () => {});
     return res.json({
       data: {

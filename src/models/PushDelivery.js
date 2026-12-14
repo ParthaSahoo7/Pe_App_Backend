@@ -22,6 +22,8 @@ const schema = new mongoose.Schema(
     attempts: { type: Number, default: 0 },
     audienceArtistIds: { type: [mongoose.Schema.Types.ObjectId], default: undefined },
     ticketId: String,
+    lastErrorCode: String,
+    lastError: String,
     nextAttempt: { type: Date, default: Date.now },
     leaseUntil: Date,
     openedAt: Date,

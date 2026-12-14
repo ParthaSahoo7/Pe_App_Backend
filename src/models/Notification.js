@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { emitToUser } from '../realtime/socketServer.js';
 
 const { Schema } = mongoose;
 
@@ -49,6 +50,17 @@ const NotificationSchema = new Schema(
 );
 
 NotificationSchema.index({ userId: 1, createdAt: -1 });
+
+NotificationSchema.post('save', (doc) => {
+  if (!doc?.userId) return;
+  emitToUser(doc.userId, 'notification:new', {
+    id: String(doc._id),
+    title: doc.title,
+    message: doc.message,
+    type: doc.type,
+    createdAt: doc.createdAt,
+  });
+});
 
 const Notification = mongoose.model('Notification', NotificationSchema);
 
