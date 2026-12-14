@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { emitToAdmins } from '../realtime/socketServer.js';
 
 const DEFAULT_LOG_RETENTION_SECONDS = 14 * 24 * 60 * 60; // 14 days
 
@@ -76,6 +77,16 @@ serverLogSchema.index(
   { timestamp: 1 },
   { expireAfterSeconds: DEFAULT_LOG_RETENTION_SECONDS }
 );
+
+serverLogSchema.post('insertMany', function emitAdminLogsAppend(docs) {
+  if (!Array.isArray(docs) || docs.length === 0) return;
+  const lastDoc = docs[docs.length - 1];
+  emitToAdmins('logs:append', {
+    count: docs.length,
+    latestLevel: lastDoc?.level || 'info',
+    timestamp: Date.now(),
+  });
+});
 
 const ServerLog = mongoose.models.ServerLog || mongoose.model('ServerLog', serverLogSchema);
 export default ServerLog;

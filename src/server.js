@@ -25,36 +25,24 @@ const startServer = async () => {
   }
 
   try {
-    app.listen(PORT, () => {
+    const http = await import('http');
+    const { initSocketServer } = await import('./realtime/socketServer.js');
+    const httpServer = http.default.createServer(app);
+    initSocketServer(httpServer);
+
+    httpServer.listen(PORT, () => {
       logger.info(`✅ Server running on http://localhost:${PORT}`);
       console.log(`✅ Server running on http://localhost:${PORT}`);
 
-      // Background reconciler for AWS MediaConvert transcoding jobs
-      const INGEST_POLL_INTERVAL_MS = 30000; // 30 seconds
-      setInterval(async () => {
-        try {
-          const { reconcileIngest } = await import('./modules/media/ingestService.js');
-          await reconcileIngest();
-        } catch {
-          // Silent catch for transient errors
-        }
-      }, INGEST_POLL_INTERVAL_MS);
+      // Kick one-time startup check for any in-flight MediaConvert jobs; goes idle when empty
+      import('./modules/media/ingestScheduler.js')
+        .then(({ scheduleIngestCheck }) => scheduleIngestCheck({ delayMs: 5000 }))
+        .catch(() => {});
 
-      // Background push delivery & scheduled broadcast worker
-      const PUSH_POLL_INTERVAL_MS = 15000; // 15 seconds
-      let pushTickRunning = false;
-      setInterval(async () => {
-        if (process.env.PUSH_ENABLED !== 'true' || pushTickRunning) return;
-        pushTickRunning = true;
-        try {
-          const { deliverPushes } = await import('./modules/push/pushService.js');
-          await deliverPushes();
-        } catch {
-          // Silent catch for transient push provider errors
-        } finally {
-          pushTickRunning = false;
-        }
-      }, PUSH_POLL_INTERVAL_MS);
+      // Event-driven push scheduler: wakes only when a queued/scheduled push is due
+      import('./modules/push/pushScheduler.js')
+        .then(({ triggerPushScheduler }) => triggerPushScheduler())
+        .catch(() => {});
     });
   } catch (serverError) {
     logger.error('❌ Failed to start server:', serverError);

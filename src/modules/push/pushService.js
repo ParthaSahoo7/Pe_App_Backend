@@ -16,6 +16,7 @@ import {
   extractExpoFailure,
   isPermanentPushErrorCode,
 } from './pushHelpers.js';
+import { emitToUsers } from '../../realtime/socketServer.js';
 
 const preference = (category) => {
   if (category === 'orders') return 'orderNotifications';
@@ -160,6 +161,14 @@ export async function distributeInAppBroadcast({
     }));
 
     await Notification.insertMany(notifs, { ordered: false }).catch(() => {});
+    emitToUsers(recipientIds, 'notification:new', {
+      title: title.trim(),
+      message: body.trim(),
+      type: notifType,
+      category,
+      eventKey,
+      createdAt: new Date().toISOString(),
+    });
     return notifs.length;
   } catch {
     return 0;
@@ -228,6 +237,11 @@ export async function queuePush({
       { upsert: true }
     );
     queued += result.upsertedCount;
+  }
+  if (queued > 0) {
+    void import('./pushScheduler.js')
+      .then(({ triggerPushScheduler }) => triggerPushScheduler())
+      .catch(() => {});
   }
   return { queued };
 }

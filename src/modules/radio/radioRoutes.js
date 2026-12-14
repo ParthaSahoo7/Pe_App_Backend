@@ -258,6 +258,12 @@ router.post(
     const { userId, sessionKey } = resolveListenerIdentity(req);
     await touchRadioPresence({ sessionKey, stationId, userId });
 
+    void import('../../realtime/socketServer.js')
+      .then(({ emitRadioPresence }) =>
+        emitRadioPresence({ stationId: String(stationId), action: 'heartbeat', timestamp: Date.now() })
+      )
+      .catch(() => {});
+
     const elapsedSec = Math.min(60, Math.max(5, Math.round(Number(req.body?.seconds) || 25)));
     void AnalyticsEvent.create({
       eventType: 'radio_heartbeat',
@@ -286,6 +292,11 @@ router.post(
     const stationId = new mongoose.Types.ObjectId(req.params.id);
     const { sessionKey } = resolveListenerIdentity(req);
     await RadioListener.deleteOne({ sessionKey, stationId }).catch(() => {});
+    void import('../../realtime/socketServer.js')
+      .then(({ emitRadioPresence }) =>
+        emitRadioPresence({ stationId: String(stationId), action: 'leave', timestamp: Date.now() })
+      )
+      .catch(() => {});
     res.json({ data: { active: false } });
   })
 );

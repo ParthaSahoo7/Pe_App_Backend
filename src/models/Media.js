@@ -1,6 +1,7 @@
 // const mongoose = require('mongoose');
 // const { Schema } = mongoose;
 import mongoose from 'mongoose';
+import { emitToAdmins } from '../realtime/socketServer.js';
 const { Schema } = mongoose;
 
 const MediaSchema = new Schema({
@@ -82,5 +83,22 @@ MediaSchema.index({reviewStatus:1,submittedAt:-1});
 MediaSchema.index({ uploadedBy: 1, visibility: 1 });
 
 MediaSchema.index({ isActive: 1, isPublished: 1, visibility: 1, transcodingStatus: 1, releaseDate: -1, _id: -1 });
+
+MediaSchema.pre('save', function flagTranscodeEvent(next) {
+  if (!this.isNew && this.isModified('transcodingStatus')) {
+    this.$locals.emitTranscodeUpdate = true;
+  }
+  next();
+});
+
+MediaSchema.post('save', function emitTranscodeEvent(doc) {
+  if (!doc?.$locals?.emitTranscodeUpdate) return;
+  emitToAdmins('media:transcode', {
+    mediaId: String(doc._id),
+    transcodingStatus: doc.transcodingStatus,
+    timestamp: Date.now(),
+  });
+});
+
 const Media = mongoose.model('Media', MediaSchema);
 export default Media; // ✅ Use ESM export
