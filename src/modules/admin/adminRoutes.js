@@ -1066,8 +1066,14 @@ router.get('/media', action(async (req, res) => {
   const page = Math.max(1, Math.min(1000, parseInt(req.query.page, 10) || 1));
   const limit = req.query.limit === 'all' ? 1000 : Math.max(1, Math.min(200, parseInt(req.query.limit, 10) || 50));
 
-  const [items, total, statusCounts] = await Promise.all([
-    Media.find(query).sort(sort).skip((page - 1) * limit).limit(limit).lean(),
+  const [rawItems, total, statusCounts] = await Promise.all([
+    Media.find(query)
+      .populate('artist', 'name')
+      .populate('uploadedBy', 'username')
+      .sort(sort)
+      .skip((page - 1) * limit)
+      .limit(limit)
+      .lean(),
     Media.countDocuments(query),
     Media.aggregate([
       { $match: { isDeleted: { $ne: true } } },
@@ -1082,6 +1088,18 @@ router.get('/media', action(async (req, res) => {
       },
     ]),
   ]);
+
+  const objectIdPattern = /^[a-f\d]{24}$/i;
+  const items = rawItems.map((item) => {
+    const rawArtistName = typeof item.artistName === 'string' ? item.artistName.trim() : '';
+    const validArtistName = rawArtistName && !objectIdPattern.test(rawArtistName) ? rawArtistName : '';
+    const populatedArtistName = item.artist && typeof item.artist === 'object' ? String(item.artist.name || '').trim() : '';
+    const uploaderName = item.uploadedBy && typeof item.uploadedBy === 'object' ? String(item.uploadedBy.username || '').trim() : '';
+    return {
+      ...item,
+      artistName: validArtistName || populatedArtistName || uploaderName || '',
+    };
+  });
 
   const counts = {
     all: statusCounts?.[0]?.all?.[0]?.count || 0,
@@ -2942,26 +2960,71 @@ router.post('/broadcast', action(async (req, res) => {
 }));
 
 router.delete('/broadcasts/:id', action(async (req, res) => {
-  const rawId = req.params.id;
+  const rawId = decodeURIComponent(req.params.id || '').trim();
+  if (!rawId) throw httpError(400, 'Broadcast ID is required.');
+
   if (mongoose.isValidObjectId(rawId)) {
     const objId = id(rawId);
     const campaign = await ScheduledBroadcast.findByIdAndDelete(objId);
     if (campaign) {
-      await Delivery.deleteMany({ eventKey: campaign.eventKey, status: 'queued' });
-      await audited(req, 'push.cancel', objId, ['status'], async () => campaign);
-      return res.json({ data: { cancelled: true, deliveryId: objId } });
+      const [deliveryRes] = await Promise.all([
+        Delivery.deleteMany({ eventKey: campaign.eventKey }),
+        Notification.deleteMany({ 'metadata.eventKey': campaign.eventKey }),
+      ]);
+      void import('../push/pushScheduler.js')
+        .then(({ scheduleNextPushWakeup }) => scheduleNextPushWakeup())
+        .catch(() => {});
+      const wasPending = campaign.status === 'scheduled';
+      await audited(
+        req,
+        wasPending ? 'push.cancel' : 'push.delete',
+        objId,
+        ['status'],
+        async () => campaign
+      );
+      return res.json({
+        data: {
+          deleted: true,
+          cancelled: wasPending,
+          deliveryId: objId,
+          eventKey: campaign.eventKey,
+          deletedDeliveries: deliveryRes.deletedCount || 0,
+        },
+      });
     }
     const delivery = await Delivery.findByIdAndDelete(objId);
     if (!delivery) throw httpError(404, 'Broadcast delivery not found.');
-    await audited(req, 'push.cancel', objId, ['status'], async () => delivery);
-    return res.json({ data: { cancelled: true, deliveryId: objId } });
+    await audited(req, 'push.delete', objId, ['status'], async () => delivery);
+    return res.json({ data: { deleted: true, cancelled: false, deliveryId: objId } });
   }
 
-  // Support cancelling legacy delivery-only eventKeys
-  const deleted = await Delivery.deleteMany({ eventKey: String(rawId), status: 'queued' });
-  if (deleted.deletedCount === 0) throw httpError(404, 'Broadcast campaign not found.');
-  await audited(req, 'push.cancel', rawId, ['status'], async () => ({ eventKey: rawId }));
-  res.json({ data: { cancelled: true, deliveryId: rawId } });
+  // Delete legacy delivery-only or eventKey-referenced campaigns completely
+  const eventKey = String(rawId);
+  const [deletedCampaigns, deletedDeliveries, deletedNotifications] = await Promise.all([
+    ScheduledBroadcast.deleteMany({ eventKey }),
+    Delivery.deleteMany({ eventKey }),
+    Notification.deleteMany({ 'metadata.eventKey': eventKey }),
+  ]);
+  if (
+    deletedCampaigns.deletedCount === 0 &&
+    deletedDeliveries.deletedCount === 0 &&
+    deletedNotifications.deletedCount === 0
+  ) {
+    throw httpError(404, 'Broadcast campaign not found.');
+  }
+  void import('../push/pushScheduler.js')
+    .then(({ scheduleNextPushWakeup }) => scheduleNextPushWakeup())
+    .catch(() => {});
+  await audited(req, 'push.delete', eventKey, ['status'], async () => ({ eventKey }));
+  res.json({
+    data: {
+      deleted: true,
+      cancelled: false,
+      deliveryId: eventKey,
+      eventKey,
+      deletedDeliveries: deletedDeliveries.deletedCount || 0,
+    },
+  });
 }));
 
 router.post('/broadcasts/image-presigned', action(async (req, res) => {

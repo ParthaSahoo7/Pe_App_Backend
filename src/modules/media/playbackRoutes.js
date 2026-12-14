@@ -1,4 +1,6 @@
+import { S3Client } from '@aws-sdk/client-s3';
 import { downloadRenditions } from '../../domain/downloadRenditions.js';
+import { resolveAccessibleImageUrl } from '../../utils/s3ImageUrl.js';
 import { mediaAccess } from '../../domain/entitlements.js';
 import Preferences from '../../models/ExperiencePreferences.js';
 import Media from '../../models/Media.js';
@@ -13,6 +15,14 @@ import { httpError } from '../../utils/security.js';
 import HeroBanner from '../../models/HeroBanner.js';
 import { filterContinueWatchingRows, recordProgressTelemetry } from '../analytics/eventTracker.js';
 const router = express.Router();
+let cachedS3Client = null;
+function getS3Client() {
+  if (cachedS3Client) return cachedS3Client;
+  const region = process.env.AWS_REGION?.trim();
+  if (!region) return null;
+  cachedS3Client = new S3Client({ region });
+  return cachedS3Client;
+}
 router.use(['/me/entitlements', '/playback-sessions', '/download-grants', '/download-options', '/playback-progress', '/continue-watching'], authorizeUser);
 const action = fn => (req, res, next) => Promise.resolve(fn(req, res)).catch(next);
 const id = value => { if (!mongoose.isValidObjectId(value)) throw httpError(400, 'Invalid media ID.'); return value; };
@@ -65,6 +75,28 @@ router.get('/billboards', action(async (req, res) => {
       select: 'title type description thumbnailUrl duration streamUrl hlsUrl isPublished isActive'
     })
     .lean();
-  res.json({ data: banners });
+
+  const s3Client = getS3Client();
+  const resolvedBanners = await Promise.all(
+    banners.map(async (banner) => {
+      const resolvedImageUrl = banner.imageUrl
+        ? await resolveAccessibleImageUrl(banner.imageUrl, s3Client)
+        : '';
+      let resolvedMedia = banner.mediaId;
+      if (resolvedMedia && typeof resolvedMedia === 'object' && resolvedMedia.thumbnailUrl) {
+        resolvedMedia = {
+          ...resolvedMedia,
+          thumbnailUrl: await resolveAccessibleImageUrl(resolvedMedia.thumbnailUrl, s3Client),
+        };
+      }
+      return {
+        ...banner,
+        ...(resolvedImageUrl ? { imageUrl: resolvedImageUrl } : {}),
+        mediaId: resolvedMedia,
+      };
+    })
+  );
+
+  res.json({ data: resolvedBanners });
 }));
 export default router;

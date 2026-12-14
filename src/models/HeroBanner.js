@@ -7,7 +7,7 @@ const HeroBannerSchema = new Schema({
   badgeText: { type: String, trim: true, maxlength: 30, default: 'FEATURED' },
   imageUrl: { type: String, required: true, trim: true },
   mediaId: { type: Schema.Types.ObjectId, ref: 'Media' },
-  ctaText: { type: String, trim: true, maxlength: 50, default: 'Watch Now' },
+  ctaText: { type: String, trim: true, maxlength: 50, default: 'Play' },
   customUrl: { type: String, trim: true },
   order: { type: Number, default: 0 },
   isActive: { type: Boolean, default: true },
