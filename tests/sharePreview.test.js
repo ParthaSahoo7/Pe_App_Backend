@@ -56,6 +56,12 @@ test('buildAssetLinksPayload and buildAppleAppSiteAssociationPayload expose vali
       'FA:C6:17:45:DC:09:03:78:6F:B9:ED:E6:2A:96:2B:39:9F:73:48:F0:BB:6F:89:9B:83:32:66:75:91:03:3B:9C'
     )
   );
+  const defaultAasa = buildAppleAppSiteAssociationPayload();
+  assert.equal(defaultAasa.applinks.details[0].appID, 'KMV8B97PK6.com.peentertainment.musicapp');
+  assert.ok(defaultAasa.applinks.details[0].appIDs.includes('KMV8B97PK6.com.peentertainment.musicapp'));
+  assert.ok(defaultAasa.applinks.details[0].paths.includes('/share/*'));
+  assert.ok(defaultAasa.applinks.details[0].components.some((c) => c['/'] === '/share/*'));
+
   const aasa = buildAppleAppSiteAssociationPayload({ teamId: 'TEAM123' });
   assert.equal(aasa.applinks.details[0].appID, 'TEAM123.com.peentertainment.musicapp');
   assert.ok(aasa.applinks.details[0].paths.includes('/share/*'));

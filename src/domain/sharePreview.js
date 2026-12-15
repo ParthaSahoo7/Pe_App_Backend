@@ -123,17 +123,34 @@ export function truncatePreviewText(value = '', maxLength = 180) {
   return `${normalized.slice(0, maxLength - 1).trimEnd()}…`;
 }
 
+function normalizeSha256Fingerprint(raw = '') {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/^SHA256:\s*/i, '')
+    .toUpperCase();
+  if (/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(cleaned)) return cleaned;
+  const compact = cleaned.replace(/[^0-9A-F]/g, '');
+  if (compact.length === 64) {
+    return compact.match(/.{2}/g).join(':');
+  }
+  return '';
+}
+
 export function buildAssetLinksPayload({
   packageName = process.env.ANDROID_APP_PACKAGE || 'com.peententainment.musicapp',
   defaultFingerprint = 'FA:C6:17:45:DC:09:03:78:6F:B9:ED:E6:2A:96:2B:39:9F:73:48:F0:BB:6F:89:9B:83:32:66:75:91:03:3B:9C',
-  extraFingerprints = process.env.ANDROID_APP_LINK_SHA256_FINGERPRINTS || '',
+  extraFingerprints =
+    process.env.ANDROID_APP_LINK_SHA256_FINGERPRINTS ||
+    process.env.ANDROID_SHA256_FINGERPRINTS ||
+    process.env.ANDROID_APP_LINK_FINGERPRINTS ||
+    '',
 } = {}) {
   const extras = String(extraFingerprints)
     .split(',')
-    .map((fp) => fp.trim().toUpperCase())
-    .filter((fp) => /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(fp));
+    .map(normalizeSha256Fingerprint)
+    .filter(Boolean);
   const fingerprints = Array.from(
-    new Set([defaultFingerprint, ...extras].filter(Boolean))
+    new Set([normalizeSha256Fingerprint(defaultFingerprint), ...extras].filter(Boolean))
   );
 
   return [
@@ -152,7 +169,7 @@ export function buildAppleAppSiteAssociationPayload({
   bundleId = process.env.IOS_BUNDLE_IDENTIFIER ||
     process.env.APPLE_BUNDLE_ID ||
     'com.peentertainment.musicapp',
-  teamId = process.env.APPLE_TEAM_ID || '',
+  teamId = process.env.APPLE_TEAM_ID || 'KMV8B97PK6',
 } = {}) {
   const appId = teamId ? `${teamId}.${bundleId}` : bundleId;
   return {
@@ -161,7 +178,15 @@ export function buildAppleAppSiteAssociationPayload({
       details: [
         {
           appID: appId,
+          appIDs: [appId],
           paths: ['/share/*', '/share/media/*', '/share/radio/*', '/share/artist/*', '/share/album/*'],
+          components: [
+            { '/': '/share/*' },
+            { '/': '/share/media/*' },
+            { '/': '/share/radio/*' },
+            { '/': '/share/artist/*' },
+            { '/': '/share/album/*' },
+          ],
         },
       ],
     },
