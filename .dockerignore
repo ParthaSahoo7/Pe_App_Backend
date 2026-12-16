@@ -3,3 +3,4 @@ npm-debug.log
 .env
 *.p8
 certs/private/
+google-play-service-account.json
