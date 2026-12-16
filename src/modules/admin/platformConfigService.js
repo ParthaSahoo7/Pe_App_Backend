@@ -83,7 +83,7 @@ export function buildDefaultPlatformSettings() {
     legal: {
       brandName: 'Music Collision Radio',
       operatorName: 'Music Collision Entertainment LLC',
-      supportEmail: 'support@musiccollisionradio.com',
+      supportEmail: 'jamezbrooks@gmail.com',
       legalEmail: 'legal@musiccollisionradio.com',
       privacyEmail: 'privacy@musiccollisionradio.com',
       businessAddress: 'Washington, DC, USA',

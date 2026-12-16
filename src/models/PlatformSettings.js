@@ -47,7 +47,7 @@ const PlatformSettingsSchema = new mongoose.Schema(
     legal: {
       brandName: { type: String, default: 'Music Collision Radio', trim: true },
       operatorName: { type: String, default: 'Music Collision Entertainment LLC', trim: true },
-      supportEmail: { type: String, default: 'support@musiccollisionradio.com', trim: true },
+      supportEmail: { type: String, default: 'jamezbrooks@gmail.com', trim: true },
       legalEmail: { type: String, default: 'legal@musiccollisionradio.com', trim: true },
       privacyEmail: { type: String, default: 'privacy@musiccollisionradio.com', trim: true },
       businessAddress: { type: String, default: 'Washington, DC, USA', trim: true },
