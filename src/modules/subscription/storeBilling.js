@@ -70,9 +70,49 @@ async function verifyApple(transactionId) {
   status: tx.revocationDate || status === 5 ? 'revoked' : status === 4 ? 'grace' : status === 1 ? 'active' : 'expired',
   autoRenew: renewal.autoRenewStatus === 1 };
 }
-const googleAuth = new GoogleAuth({ scopes: ['https://www.googleapis.com/auth/androidpublisher'] });
+const ANDROID_PUBLISHER_SCOPE = 'https://www.googleapis.com/auth/androidpublisher';
+
+function normalizeServiceAccountCredentials(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  if (!parsed.client_email || !parsed.private_key) return null;
+  return {
+    ...parsed,
+    private_key: String(parsed.private_key).replace(/\\n/g, '\n'),
+  };
+}
+
+export function resolveGoogleAuthOptions(env = process.env) {
+  const raw = String(env.GOOGLE_SERVICE_ACCOUNT_JSON || env.GOOGLE_APPLICATION_CREDENTIALS || '').trim();
+  const base = { scopes: [ANDROID_PUBLISHER_SCOPE] };
+  if (!raw) return base;
+
+  if (raw.startsWith('{')) {
+    const parsed = normalizeServiceAccountCredentials(JSON.parse(raw));
+    if (parsed) return { ...base, credentials: parsed };
+  }
+
+  if (/^[A-Za-z0-9+/=]+$/.test(raw) && raw.length >= 64) {
+    try {
+      const decoded = Buffer.from(raw, 'base64').toString('utf8').replace(/^\uFEFF/, '').trim();
+      if (decoded.startsWith('{')) {
+        const parsed = normalizeServiceAccountCredentials(JSON.parse(decoded));
+        if (parsed) return { ...base, credentials: parsed };
+      }
+    } catch {
+      // Treat as a file path if base64/JSON decoding does not produce credentials.
+    }
+  }
+
+  return { ...base, keyFilename: raw };
+}
+
 async function googleRequest(path, options = {}) {
  if (!process.env.GOOGLE_PLAY_PACKAGE_NAME) throw httpError(503, 'Google subscriptions are not configured.');
+ const authOptions = resolveGoogleAuthOptions(process.env);
+ if (!authOptions.credentials && !authOptions.keyFilename) {
+   throw httpError(503, 'Google Play credentials are not configured.');
+ }
+ const googleAuth = new GoogleAuth(authOptions);
  const client = await googleAuth.getClient();
  return (await client.request({ url: `https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${encodeURIComponent(process.env.GOOGLE_PLAY_PACKAGE_NAME)}/${path}`, ...options })).data;
 }
