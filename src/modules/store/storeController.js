@@ -266,7 +266,7 @@ const getCouponsController = async (req, res) => {
 // get product reviews controller
 const getProductReviewsController = async (req, res) => {
   try {
-    const reviews = await storeService.getProductReviews(req.params.id);
+    const reviews = await storeService.getProductReviews(req.params.id, req.user?.userId || null);
     return res.status(200).json(successResponse(reviews, "Product reviews fetched successfully", 200));
   } catch (error) {
     return res.status(error.status || 500).json(errorResponse({ message: error.message }, 500));

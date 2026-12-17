@@ -99,6 +99,8 @@ import {
   revokeUserAuthArtifacts,
 } from '../auth/deletedAccountHelper.js';
 import Notification from '../../models/Notification.js';
+import ContentReport, { REPORT_STATUSES } from '../../models/ContentReport.js';
+import SupportMessage from '../../models/SupportMessage.js';
 import {httpError} from '../../utils/security.js';
 import { invalidateCache } from '../../utils/cache.js';
 import { reconcileIngest, submitMediaJob } from '../media/ingestService.js';
@@ -151,7 +153,7 @@ async function audited(req, action, target, fields, mutation, extraMeta = {}) {
   }
 }
 router.get('/overview',action(async(req,res)=>{
- const [applications,review,processing,published,orders,artists,albums]=await Promise.all([Application.countDocuments({status:'pending'}),Media.countDocuments({reviewStatus:'pending'}),Media.countDocuments({transcodingStatus:{$in:['pending','processing']}}),Media.countDocuments({isPublished:true,reviewStatus:'approved'}),Order.countDocuments({status:'paid'}),ReleaseArtist.countDocuments({isActive:true}),Album.countDocuments({reviewStatus:'pending',isDeleted:{$ne:true}})]);res.json({data:{applications,review,processing,published,orders,artists,albums}});
+ const [applications,review,processing,published,orders,artists,albums,openReports,openSupportMessages]=await Promise.all([Application.countDocuments({status:'pending'}),Media.countDocuments({reviewStatus:'pending'}),Media.countDocuments({transcodingStatus:{$in:['pending','processing']}}),Media.countDocuments({isPublished:true,reviewStatus:'approved'}),Order.countDocuments({status:'paid'}),ReleaseArtist.countDocuments({isActive:true}),Album.countDocuments({reviewStatus:'pending',isDeleted:{$ne:true}}),ContentReport.countDocuments({status:{$in:['open','under_review']}}),SupportMessage.countDocuments({status:{$in:['open','in_progress']}})]);res.json({data:{applications,review,processing,published,orders,artists,albums,openReports,openSupportMessages}});
 }));
 router.get('/artists', action(async (req, res) => {
   const artists = await ReleaseArtist.find()
@@ -4078,6 +4080,345 @@ router.delete('/account/sessions/:sessionId', action(async (req, res) => {
   );
   if (!removed) throw httpError(404, 'Session not found.');
   res.json({ data: { revoked: true, _id: sessionId } });
+}));
+
+// Content & Review Moderation Reports
+router.get('/reports', action(async (req, res) => {
+  const { status = 'all', targetType = 'all', reason = 'all', search = '' } = req.query;
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+  const limit = Math.min(100, Math.max(10, parseInt(req.query.limit, 10) || 25));
+
+  const query = {};
+  if (status && status !== 'all' && REPORT_STATUSES.includes(status)) {
+    query.status = status;
+  }
+  if (targetType && targetType !== 'all' && ['media', 'review', 'artist', 'user'].includes(targetType)) {
+    query.targetType = targetType;
+  }
+  if (reason && reason !== 'all') {
+    query.reason = String(reason);
+  }
+  if (search && String(search).trim()) {
+    const safeRegex = new RegExp(escapeRegex(String(search).trim().slice(0, 120)), 'i');
+    query.$or = [
+      { details: safeRegex },
+      { 'snapshot.title': safeRegex },
+      { 'snapshot.comment': safeRegex },
+      { 'snapshot.authorName': safeRegex },
+    ];
+  }
+
+  const [items, total, openCount, underReviewCount, resolvedCount, dismissedCount] =
+    await Promise.all([
+      ContentReport.find(query)
+        .populate('reporterId', 'username email firstName lastName')
+        .populate('reportedUserId', 'username email isBan isDeactivated isDeleted role')
+        .populate('reportedArtistId', 'name isActive')
+        .populate('reviewedBy', 'username email')
+        .sort({ createdAt: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean(),
+      ContentReport.countDocuments(query),
+      ContentReport.countDocuments({ status: 'open' }),
+      ContentReport.countDocuments({ status: 'under_review' }),
+      ContentReport.countDocuments({
+        status: { $in: ['resolved_removed', 'resolved_suspended'] },
+      }),
+      ContentReport.countDocuments({ status: 'dismissed' }),
+    ]);
+
+  res.json({
+    data: {
+      items,
+      total,
+      page,
+      limit,
+      pages: Math.max(1, Math.ceil(total / limit)),
+      summary: {
+        openCount,
+        underReviewCount,
+        resolvedCount,
+        dismissedCount,
+      },
+    },
+  });
+}));
+
+router.get('/reports/:id', action(async (req, res) => {
+  const reportId = id(req.params.id);
+  const report = await ContentReport.findById(reportId)
+    .populate('reporterId', 'username email firstName lastName')
+    .populate('reportedUserId', 'username email firstName lastName role isBan isDeactivated isDeleted createdAt')
+    .populate('reportedArtistId', 'name bio profilePicture isActive')
+    .populate('reviewedBy', 'username email')
+    .lean();
+  if (!report) throw httpError(404, 'Report not found.');
+
+  let liveTarget = null;
+  if (report.targetType === 'media') {
+    liveTarget = await Media.findById(report.targetId)
+      .select('title type description isActive isPublished visibility reviewStatus thumbnailUrl createdAt')
+      .lean();
+  } else if (report.targetType === 'review') {
+    liveTarget = await ProductReview.findById(report.targetId)
+      .populate('productId', 'name images category')
+      .lean();
+  } else if (report.targetType === 'artist') {
+    liveTarget = await ReleaseArtist.findById(report.targetId)
+      .select('name bio profilePicture isActive ownerId createdAt')
+      .lean();
+  }
+
+  const [priorReportsOnTarget, priorReportsOnUser] = await Promise.all([
+    ContentReport.countDocuments({ targetType: report.targetType, targetId: report.targetId }),
+    report.reportedUserId?._id
+      ? ContentReport.countDocuments({ reportedUserId: report.reportedUserId._id })
+      : Promise.resolve(0),
+  ]);
+
+  res.json({
+    data: {
+      report,
+      liveTarget,
+      counts: {
+        priorReportsOnTarget,
+        priorReportsOnUser,
+      },
+    },
+  });
+}));
+
+router.patch('/reports/:id', action(async (req, res) => {
+  const reportId = id(req.params.id);
+  const {
+    status,
+    removeContent = false,
+    suspendUser = false,
+    suspendMode = 'ban',
+    resolutionNote = '',
+  } = req.body || {};
+
+  const cleanNote = String(resolutionNote || '').trim().slice(0, 2000);
+  let productToRecalc = null;
+
+  const updated = await audited(
+    req,
+    'moderation.report.resolve',
+    reportId,
+    ['status', 'resolutionAction', 'removeContent', 'suspendUser'],
+    async (session) => {
+      const report = await ContentReport.findById(reportId).session(session);
+      if (!report) throw httpError(404, 'Report not found.');
+
+      let actionTaken = 'none';
+      const wantRemove = Boolean(removeContent);
+      const wantSuspend = Boolean(suspendUser);
+
+      if (wantRemove) {
+        if (report.targetType === 'media') {
+          await Media.findByIdAndUpdate(
+            report.targetId,
+            {
+              $set: {
+                isActive: false,
+                isPublished: false,
+                visibility: 'private',
+                reviewStatus: 'rejected',
+                reviewNote: cleanNote || 'Removed following user report investigation',
+              },
+              $inc: { reviewRevision: 1 },
+            },
+            { session }
+          );
+          actionTaken = 'remove_content';
+        } else if (report.targetType === 'review') {
+          const rev = await ProductReview.findByIdAndUpdate(
+            report.targetId,
+            {
+              $set: {
+                isHidden: true,
+                moderationNote: cleanNote || 'Hidden following user report investigation',
+              },
+            },
+            { new: true, session }
+          );
+          if (rev?.productId) productToRecalc = rev.productId;
+          actionTaken = 'hide_review';
+        } else if (report.targetType === 'artist') {
+          await ReleaseArtist.findByIdAndUpdate(
+            report.targetId,
+            { $set: { isActive: false } },
+            { session }
+          );
+          actionTaken = 'deactivate_artist';
+        }
+      }
+
+      if (wantSuspend) {
+        const offenderId = report.reportedUserId || (report.targetType === 'user' ? report.targetId : null);
+        if (!offenderId) {
+          throw httpError(400, 'No linked user account found to suspend for this report.');
+        }
+        if (String(offenderId) === String(req.user.userId)) {
+          throw httpError(400, 'You cannot suspend your own admin account.');
+        }
+
+        const isBan = suspendMode !== 'deactivate';
+        await User.findOneAndUpdate(
+          { _id: offenderId, isDeleted: { $ne: true } },
+          {
+            $set: isBan ? { isBan: true } : { isDeactivated: true },
+            $inc: { tokenVersion: 1 },
+          },
+          { session }
+        );
+        await UserProfile.findOneAndUpdate(
+          { userId: offenderId },
+          { $set: { status: isBan ? 'suspended' : 'deactivated' } },
+          { session }
+        );
+        await Session.updateMany(
+          { userId: offenderId, isActive: true },
+          { $set: { isActive: false } },
+          { session }
+        );
+
+        if (isBan) {
+          await ReleaseArtist.updateMany(
+            { ownerId: offenderId },
+            { $set: { isActive: false } },
+            { session }
+          );
+        }
+
+        actionTaken = wantRemove ? 'remove_and_suspend' : 'suspend_user';
+      }
+
+      const nextStatus =
+        status && REPORT_STATUSES.includes(status)
+          ? status
+          : wantSuspend
+            ? 'resolved_suspended'
+            : wantRemove
+              ? 'resolved_removed'
+              : 'under_review';
+
+      report.status = nextStatus;
+      report.resolutionAction = actionTaken;
+      if (cleanNote) report.resolutionNote = cleanNote;
+      report.reviewedBy = req.user.userId;
+      report.reviewedAt = new Date();
+      await report.save({ session });
+
+      // Close sibling open reports on the same target when enforcement resolves it
+      if (['resolved_removed', 'resolved_suspended'].includes(nextStatus)) {
+        await ContentReport.updateMany(
+          {
+            _id: { $ne: report._id },
+            targetType: report.targetType,
+            targetId: report.targetId,
+            status: { $in: ['open', 'under_review'] },
+          },
+          {
+            $set: {
+              status: nextStatus,
+              resolutionAction: actionTaken,
+              resolutionNote: cleanNote || 'Resolved alongside primary moderation report',
+              reviewedBy: req.user.userId,
+              reviewedAt: new Date(),
+            },
+          },
+          { session }
+        );
+      }
+
+      return report;
+    },
+    { targetType: 'report' }
+  );
+
+  if (productToRecalc) {
+    await recalculateProductRating(productToRecalc);
+  }
+  if (removeContent) {
+    await invalidateCache('media:*', 'store:product*', 'artist:*').catch(() => {});
+  }
+
+  res.json({ data: updated });
+}));
+
+// In-App Contact Us / Support Messages Inbox
+router.get('/support-messages', action(async (req, res) => {
+  const { status = 'all', search = '' } = req.query;
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+  const limit = Math.min(100, Math.max(10, parseInt(req.query.limit, 10) || 25));
+
+  const query = {};
+  if (status && status !== 'all' && ['open', 'in_progress', 'resolved'].includes(status)) {
+    query.status = status;
+  }
+  if (search && String(search).trim()) {
+    const safeRegex = new RegExp(escapeRegex(String(search).trim().slice(0, 120)), 'i');
+    query.$or = [
+      { email: safeRegex },
+      { name: safeRegex },
+      { topic: safeRegex },
+      { subject: safeRegex },
+      { message: safeRegex },
+    ];
+  }
+
+  const [items, total, openCount] = await Promise.all([
+    SupportMessage.find(query)
+      .populate('userId', 'username email role')
+      .populate('reviewedBy', 'username email')
+      .sort({ createdAt: -1 })
+      .skip((page - 1) * limit)
+      .limit(limit)
+      .lean(),
+    SupportMessage.countDocuments(query),
+    SupportMessage.countDocuments({ status: { $in: ['open', 'in_progress'] } }),
+  ]);
+
+  res.json({
+    data: {
+      items,
+      total,
+      page,
+      limit,
+      pages: Math.max(1, Math.ceil(total / limit)),
+      openCount,
+    },
+  });
+}));
+
+router.patch('/support-messages/:id', action(async (req, res) => {
+  const msgId = id(req.params.id);
+  const { status, adminNote } = req.body || {};
+  const patch = {};
+  if (status !== undefined) {
+    if (!['open', 'in_progress', 'resolved'].includes(status)) {
+      throw httpError(400, 'Invalid support message status.');
+    }
+    patch.status = status;
+    patch.resolvedAt = status === 'resolved' ? new Date() : null;
+  }
+  if (adminNote !== undefined) {
+    patch.adminNote = String(adminNote || '').trim().slice(0, 2000);
+  }
+  patch.reviewedBy = req.user.userId;
+
+  const doc = await SupportMessage.findByIdAndUpdate(
+    msgId,
+    { $set: patch },
+    { new: true }
+  )
+    .populate('userId', 'username email role')
+    .populate('reviewedBy', 'username email');
+  if (!doc) throw httpError(404, 'Support message not found.');
+
+  res.json({ data: doc });
 }));
 
 export default router;

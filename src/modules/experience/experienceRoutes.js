@@ -17,6 +17,7 @@ import Progress from '../../models/PlaybackProgress.js';
 import WatchingHistory from '../../models/WatchingHistory.js';
 import Preferences from '../../models/ExperiencePreferences.js';
 import { httpError } from '../../utils/security.js';
+import { getBlockedContext } from '../safety/safetyHelpers.js';
 const router = express.Router();
 const action = fn => (req,res,next) => Promise.resolve(fn(req,res)).catch(next);
 const id = value => { if(typeof value!=='string'||!mongoose.isValidObjectId(value))throw httpError(400,'Invalid ID.');return value; };
@@ -50,7 +51,8 @@ router.get('/related/:mediaId',action(async(req,res)=>{
 // User Protected Experience Endpoints
 router.use(authorizeUser);
 router.get('/artists/following',action(async(req,res)=>{
- const follows=await Follow.find({userId:req.user.userId,isActive:true}).sort({followedAt:-1}).limit(100).populate({path:'artistId',match:{isActive:true},select:'name bio profilePicture'}).lean();
+ const ctx=await getBlockedContext(req.user.userId);
+ const follows=await Follow.find({userId:req.user.userId,isActive:true,artistId:{$nin:ctx.blockedArtistIds}}).sort({followedAt:-1}).limit(100).populate({path:'artistId',match:{isActive:true,ownerId:{$nin:ctx.blockedUserIds}},select:'name bio profilePicture'}).lean();
  res.json({data:follows.filter(x=>x.artistId)});
 }));
 router.get('/artists/:artistId/follow',action(async(req,res)=>res.json({data:{following:!!await Follow.exists({userId:req.user.userId,artistId:id(req.params.artistId),isActive:true})}})));
@@ -84,9 +86,10 @@ router.delete('/albums/:albumId/save',action(async(req,res)=>{
  res.json({data:{saved:false}});
 }));
 router.get('/following-releases',action(async(req,res)=>{
- const follows=await Follow.find({userId:req.user.userId,isActive:true}).select('artistId').limit(100).lean();
- const artists=await Artist.find({_id:{$in:follows.map(x=>x.artistId)},isActive:true}).select('media').lean();
- const items=await Media.find({_id:{$in:artists.flatMap(x=>x.media||[])},...publicMedia()}).select(mediaFields).sort({releaseDate:-1,_id:-1}).limit(30).lean();
+ const ctx=await getBlockedContext(req.user.userId);
+ const follows=await Follow.find({userId:req.user.userId,isActive:true,artistId:{$nin:ctx.blockedArtistIds}}).select('artistId').limit(100).lean();
+ const artists=await Artist.find({_id:{$in:follows.map(x=>x.artistId)},isActive:true,ownerId:{$nin:ctx.blockedUserIds}}).select('media').lean();
+ const items=await Media.find({_id:{$in:artists.flatMap(x=>x.media||[])},uploadedBy:{$nin:ctx.blockedUserIds},...publicMedia()}).select(mediaFields).sort({releaseDate:-1,_id:-1}).limit(30).lean();
  res.json({data:items});
 }));
 router.get('/preferences',action(async(req,res)=>res.json({data:await Preferences.findOne({userId:req.user.userId}).select('saveHistory recommendations -_id').lean()||{saveHistory:true,recommendations:true}})));
