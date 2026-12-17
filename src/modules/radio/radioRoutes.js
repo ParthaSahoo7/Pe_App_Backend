@@ -6,7 +6,7 @@ import RadioListener from '../../models/RadioListener.js';
 import AnalyticsEvent from '../../models/AnalyticsEvent.js';
 import Media from '../../models/Media.js';
 import { publicMedia } from '../../domain/catalog.js';
-import { DEFAULT_RADIO_STATIONS, enrichStationPayload } from '../../domain/radioCatalog.js';
+import { enrichStationPayload } from '../../domain/radioCatalog.js';
 import { httpError } from '../../utils/security.js';
 
 const router = express.Router();
@@ -68,26 +68,6 @@ async function loadLiveCountsByStation() {
   }
 }
 
-export async function ensureFlagshipStations() {
-  const results = [];
-  for (const station of DEFAULT_RADIO_STATIONS) {
-    const doc = await RadioStation.findOneAndUpdate(
-      { name: station.name },
-      { $setOnInsert: station },
-      { upsert: true, new: true }
-    );
-    results.push(doc);
-  }
-  return results;
-}
-
-async function seedStationsIfEmpty() {
-  const count = await RadioStation.countDocuments();
-  if (count === 0) {
-    await ensureFlagshipStations();
-  }
-}
-
 async function loadPublicAudioCatalog() {
   return Media.find({ ...publicMedia(), type: { $in: ['music', 'podcast'] } })
     .select('title type thumbnailUrl mediaUrl isPremium genres tags duration artistName artist uploadedBy')
@@ -102,7 +82,6 @@ async function loadPublicAudioCatalog() {
 router.get(
   '/stations',
   action(async (_req, res) => {
-    await seedStationsIfEmpty();
     const [stations, catalogMedia, liveCounts] = await Promise.all([
       RadioStation.find({ isActive: true })
         .populate({

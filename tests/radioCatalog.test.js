@@ -1,20 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  DEFAULT_RADIO_STATIONS,
   sanitizeStreamUrl,
   matchStationTracks,
   computeLiveRadioCursor,
   enrichStationPayload,
 } from '../src/domain/radioCatalog.js';
-
-test('DEFAULT_RADIO_STATIONS includes Collision Go-Go, Hip-Hop, R&B, and Pop', () => {
-  const genres = DEFAULT_RADIO_STATIONS.map((s) => s.genre);
-  assert.ok(genres.includes('go-go'));
-  assert.ok(genres.includes('hip-hop'));
-  assert.ok(genres.includes('r&b'));
-  assert.ok(genres.includes('pop'));
-});
 
 test('sanitizeStreamUrl allows http/https and rejects invalid or dangerous schemes', () => {
   assert.equal(sanitizeStreamUrl('https://stream.example.com:8000/live.mp3'), 'https://stream.example.com:8000/live.mp3');

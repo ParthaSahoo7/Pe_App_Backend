@@ -88,7 +88,7 @@ import ServerLog from '../../models/ServerLog.js';
 import { mongoLogTransport } from '../../config/logger.js';
 import HeroBanner from '../../models/HeroBanner.js';
 import RadioStation from '../../models/RadioStation.js';
-import { DEFAULT_RADIO_STATIONS, sanitizeStreamUrl } from '../../domain/radioCatalog.js';
+import { sanitizeStreamUrl } from '../../domain/radioCatalog.js';
 import Notification from '../../models/Notification.js';
 import {httpError} from '../../utils/security.js';
 import { invalidateCache } from '../../utils/cache.js';
@@ -3120,38 +3120,6 @@ router.get('/radio-stations', action(async (req, res) => {
     .sort({ order: 1, createdAt: 1 })
     .lean();
   res.json({ data: stations });
-}));
-
-router.post('/radio-stations/seed-defaults', action(async (req, res) => {
-  const synced = [];
-  for (const st of DEFAULT_RADIO_STATIONS) {
-    const doc = await RadioStation.findOneAndUpdate(
-      { name: st.name },
-      {
-        $set: {
-          frequency: st.frequency,
-          tagline: st.tagline,
-          genre: st.genre,
-          color: st.color,
-          badge: st.badge,
-          order: st.order,
-          coverImage: st.coverImage,
-          isActive: true,
-        },
-        $setOnInsert: {
-          listeners: st.listeners,
-          playbackMode: st.playbackMode,
-          isPremium: st.isPremium,
-        },
-      },
-      { upsert: true, new: true }
-    );
-    synced.push(doc);
-  }
-  await audited(req, 'radioStation.seed_defaults', 'radio_catalog', ['stations'], async () => ({
-    title: 'Music Collision Radio Flagship Stations',
-  }));
-  res.json({ data: synced, message: 'Synced Collision Go-Go, Hip-Hop, R&B, Pop, Talk & Lo-Fi stations.' });
 }));
 
 router.post('/radio-stations', action(async (req, res) => {
