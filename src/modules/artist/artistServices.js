@@ -12,6 +12,7 @@ import Media from '../../models/Media.js';
 import UserFollowArtist from '../../models/UserFollowArtist.js';
 import Product from '../../models/Products.js';
 import { createRequestLogger } from '../../utils/requestLogger.js';
+import { getBlockedContext } from '../safety/safetyHelpers.js';
 
 
 const getAllArtists = async (userId) => {
@@ -19,14 +20,25 @@ const getAllArtists = async (userId) => {
   log.info('Fetching all artists for user');
 
   try {
-    // Get IDs of artists followed by the user
-    const followedArtists = userId
-      ? await UserFollowArtist.find({ userId, isActive: true }).select('artistId').lean()
-      : [];
+    // Get IDs of artists followed or blocked by the user
+    const [followedArtists, blockCtx] = await Promise.all([
+      userId
+        ? UserFollowArtist.find({ userId, isActive: true }).select('artistId').lean()
+        : Promise.resolve([]),
+      getBlockedContext(userId),
+    ]);
     const followedArtistIds = followedArtists.map((f) => f.artistId.toString());
 
-    // Fetch all active artists
-    const artists = await Artist.find({ isActive: true })
+    const artistQuery = { isActive: true };
+    if (blockCtx.blockedArtistIds.length > 0) {
+      artistQuery._id = { $nin: blockCtx.blockedArtistIds };
+    }
+    if (blockCtx.blockedUserIds.length > 0) {
+      artistQuery.ownerId = { $nin: blockCtx.blockedUserIds };
+    }
+
+    // Fetch all active non-blocked artists
+    const artists = await Artist.find(artistQuery)
       .populate({
         path: 'media',
         match: publicMedia(),
@@ -93,15 +105,24 @@ const getArtistById = async (artistId, userId) => {
       isActive: true,
     });
 
-    // Check if the user follows this artist
+    // Check if the user follows or blocked this artist
     let isFollowed = false;
+    let isBlocked = false;
     if (userId) {
-      const followRecord = await UserFollowArtist.findOne({
-        userId,
-        artistId,
-        isActive: true,
-      });
+      const [followRecord, blockCtx] = await Promise.all([
+        UserFollowArtist.findOne({
+          userId,
+          artistId,
+          isActive: true,
+        }),
+        getBlockedContext(userId),
+      ]);
       isFollowed = !!followRecord;
+      isBlocked = Boolean(
+        blockCtx.blockedArtistIds.some((id) => String(id) === String(artistId)) ||
+          (artist.ownerId &&
+            blockCtx.blockedUserIds.some((id) => String(id) === String(artist.ownerId)))
+      );
     }
 
     // Fetch artist merchandise
@@ -139,6 +160,7 @@ const getArtistById = async (artistId, userId) => {
       ...artist,
       followerCount,
       isFollowed,
+      isBlocked,
       merchandise: merchandise || [],
       tourDates: Array.isArray(artist.tourDates) && artist.tourDates.length > 0 ? artist.tourDates : defaultTourDates,
       communityPosts: Array.isArray(artist.communityPosts) && artist.communityPosts.length > 0 ? artist.communityPosts : defaultCommunityPosts,

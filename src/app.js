@@ -5,6 +5,7 @@ import adminRoutes from './modules/admin/adminRoutes.js';
 import albumRoutes from './modules/album/albumRoutes.js';
 import storeBillingRoutes from './modules/subscription/storeBillingRoutes.js';
 import playbackRoutes from './modules/media/playbackRoutes.js';
+import safetyRoutes from './modules/safety/safetyRoutes.js';
 import catalogProjection from './middlewares/catalogProjection.js';
 import paymentController from './modules/payment/paymentControllers.js';
 // src/app.js
@@ -98,6 +99,7 @@ app.use('/api/v1/radio', radioRoutes);
 app.use('/api/v1/notifications', notificationRoutes);
 app.use('/api/v1/profile', profileRoutes);
 app.use('/api/v1/experience', experienceRoutes);
+app.use('/api/v1/safety', safetyRoutes);
 app.use('/api/v1/studio',studioRoutes);
 app.use('/api/v1/admin', adminRoutes);
 app.use('/api/v1', playbackRoutes);

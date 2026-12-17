@@ -26,6 +26,7 @@ import {
 import { loadStoreSettings, quoteOrder } from './taxService.js';
 import { sendOrderFulfillmentEmail } from '../../utils/emailServices.js';
 import { resolveOrderBilling } from '../../utils/addressBilling.js';
+import { getBlockedContext } from '../safety/safetyHelpers.js';
 
 const fields = (data) =>
   Object.fromEntries(
@@ -562,8 +563,13 @@ const validateCoupon = async (code, subtotal) => {
   };
 };
 
-const getProductReviews = async (productId) => {
-  return ProductReview.find({ productId, isHidden: { $ne: true } })
+const getProductReviews = async (productId, viewerUserId = null) => {
+  const blockCtx = await getBlockedContext(viewerUserId);
+  const filter = { productId, isHidden: { $ne: true } };
+  if (blockCtx.blockedUserIds.length > 0) {
+    filter.userId = { $nin: blockCtx.blockedUserIds };
+  }
+  return ProductReview.find(filter)
     .sort({ createdAt: -1 })
     .limit(50)
     .lean();

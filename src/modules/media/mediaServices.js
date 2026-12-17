@@ -43,6 +43,7 @@ import Album from '../../models/Album.js';
 import { recalculateAlbumMetrics } from '../album/albumServices.js';
 import { parseLyrics } from '../../domain/lyrics.js';
 import { createRequestLogger } from '../../utils/requestLogger.js';
+import { buildBlockFilterQuery, getBlockedContext } from '../safety/safetyHelpers.js';
 import { httpError } from '../../utils/security.js';
 import dotenv from 'dotenv';
 dotenv.config();
@@ -336,6 +337,10 @@ const getAllMedia = async (userId, queryParams) => {
 
   const { visibility, type, genres } = queryParams;
   const query = publicMedia();
+  const blockConds = buildBlockFilterQuery(await getBlockedContext(userId));
+  if (blockConds.length > 0) {
+    query.$and = [...(query.$and || []), ...blockConds];
+  }
 
   if (queryParams.search) query.title = { $regex: String(queryParams.search).slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
   if (type) query.type = type;
@@ -353,10 +358,24 @@ const getAllMediaVariant = async (mediaId) => {
 
 const getMediaById = async (userId, mediaId) => {
   const media = await Media.findOne({ _id: mediaId, ...publicMedia() })
-    .select('-s3KeyOriginal -downloadS3Key -mediaUrl -uploadId -mediaConvertJobId -reviewNote -reviewedBy').populate('uploadedBy', 'username').populate('artist', 'name profilePicture bio');
+    .select('-s3KeyOriginal -downloadS3Key -mediaUrl -uploadId -mediaConvertJobId -reviewNote -reviewedBy').populate('uploadedBy', 'username').populate('artist', 'name profilePicture bio ownerId');
   if (!media) throw new Error('Media not found');
-  const variants = await MediaVariant.find({ mediaId }).select('-streamUrl');
-  return { media, variants };
+  const [variants, blockCtx] = await Promise.all([
+    MediaVariant.find({ mediaId }).select('-streamUrl'),
+    getBlockedContext(userId),
+  ]);
+  const uploaderId = String(media.uploadedBy?._id || media.uploadedBy || '');
+  const artistId = String(media.artist?._id || media.artist || '');
+  const artistOwnerId = String(media.artist?.ownerId || '');
+  const isCreatorBlocked = Boolean(
+    (uploaderId && blockCtx.blockedUserIds.some((b) => String(b) === uploaderId)) ||
+      (artistOwnerId && blockCtx.blockedUserIds.some((b) => String(b) === artistOwnerId)) ||
+      (artistId && blockCtx.blockedArtistIds.some((b) => String(b) === artistId))
+  );
+  return {
+    media: { ...media.toObject(), isCreatorBlocked },
+    variants,
+  };
 };
 
 const updateMedia = async (userId, mediaId, updateData) => {

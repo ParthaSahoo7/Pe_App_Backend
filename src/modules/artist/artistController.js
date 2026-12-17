@@ -3,6 +3,7 @@
 // const { successResponse, errorResponse } = require('../../utils/responseTemplate');
 // const { createRequestLogger } = require('../../utils/requestLogger');
 import { validationResult } from 'express-validator';
+import jwt from 'jsonwebtoken';
 import artistService from './artistServices.js';
 import { successResponse, errorResponse } from '../../utils/responseTemplate.js';  
 import { createRequestLogger } from '../../utils/requestLogger.js';
@@ -99,7 +100,15 @@ const getArtistById = async (req, res) => {
       );
     }
 
-    const userId = req.user?.userId; // Optional userId for checking follow status
+    let userId = req.user?.userId;
+    if (!userId) {
+      const token = req.headers.authorization?.match(/^Bearer (.+)$/)?.[1];
+      if (token && process.env.JWT_SECRET_KEY) {
+        try {
+          userId = jwt.verify(token, process.env.JWT_SECRET_KEY, { algorithms: ['HS256'] })?.userId;
+        } catch {}
+      }
+    }
     const artist = await artistService.getArtistById(req.params.id, userId);
 
     log.info(`Artist fetched successfully: ${artist.name}`);
