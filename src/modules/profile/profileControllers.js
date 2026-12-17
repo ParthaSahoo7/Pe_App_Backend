@@ -1,6 +1,9 @@
 import UserAuth from '../../models/UserAuth.js';
 import UserProfile from '../../models/UserProfile.js';
 import Device from '../../models/PushDevice.js';
+import Session from '../../models/Session.js';
+import EmailVerificationToken from '../../models/EmailVerificationToken.js';
+import PasswordResetToken from '../../models/PasswordResetToken.js';
 import jwt from 'jsonwebtoken';
 import { httpError } from '../../utils/security.js';
 import { S3Client } from '@aws-sdk/client-s3';
@@ -11,6 +14,10 @@ import {
 } from '../../utils/s3ImageUrl.js';
 import { normalizeHttpsUrlField } from '../../domain/studioProfile.js';
 import { resolveAuthDisplayName } from '../auth/appleProfileHelper.js';
+import {
+  buildArchivedAccountPatch,
+  revokeUserAuthArtifacts,
+} from '../auth/deletedAccountHelper.js';
 import {
   sendPasswordChangedEmail,
   sendAccountDeletedEmail,
@@ -200,20 +207,28 @@ export const changePassword = async (req, res) => {
 
 export const deleteAccount = async (req, res) => {
   const userId = req.user.userId;
+  const existingUser = await UserAuth.findById(userId)
+    .select('email username firstName deletedOriginalEmail deletedOriginalUsername')
+    .lean();
 
-  const [deletedUser] = await Promise.all([
+  await Promise.all([
     UserAuth.findByIdAndUpdate(userId, {
-      $set: { isDeleted: true, isDeactivated: true },
+      $set: buildArchivedAccountPatch(userId, existingUser || {}, { deletedBy: 'self' }),
       $inc: { tokenVersion: 1 },
-    }).select('email username firstName'),
+    }),
     UserProfile.findOneAndUpdate({ userId }, { $set: { status: 'deleted' } }),
-    Device.deleteMany({ userId }),
+    revokeUserAuthArtifacts(userId, {
+      Session,
+      EmailVerificationToken,
+      PasswordResetToken,
+      Device,
+    }),
   ]);
 
-  if (deletedUser?.email) {
-    void sendAccountDeletedEmail(deletedUser.email, {
-      userName: deletedUser.firstName || deletedUser.username || 'Listener',
-      email: deletedUser.email,
+  if (existingUser?.email && !existingUser.email.endsWith('@deleted.local')) {
+    void sendAccountDeletedEmail(existingUser.email, {
+      userName: existingUser.firstName || existingUser.username || 'Listener',
+      email: existingUser.email,
     });
   }
 

@@ -26,6 +26,10 @@ import {
   resolveAuthDisplayName,
   sanitizeAppleNamePart,
 } from './appleProfileHelper.js';
+import {
+  archiveDeletedUsersForIdentity,
+  resolveAvailableUsername,
+} from './deletedAccountHelper.js';
 import UserAuth from '../../models/UserAuth.js';
 import EmailVerificationToken from '../../models/EmailVerificationToken.js';
 import PasswordResetToken from '../../models/PasswordResetToken.js';
@@ -88,10 +92,10 @@ const register = async (req, res) => {
     }
 
     const { email, password } = req.body;
-    const username = email.split("@")[0].toLowerCase();
+    const baseUsername = email.split("@")[0].toLowerCase();
 
     log.debug(`Checking if email already exists: ${email}`);
-    const existingUser = await UserAuth.findOne({ email });
+    const existingUser = await UserAuth.findOne({ email, isDeleted: { $ne: true } });
 
     if (existingUser) {
       if (existingUser.isEmailVerified) {
@@ -135,6 +139,8 @@ const register = async (req, res) => {
     }
 
     log.debug(`Registering new user with email: ${email}`);
+    await archiveDeletedUsersForIdentity(UserAuth, { email, username: baseUsername });
+    const username = await resolveAvailableUsername(UserAuth, baseUsername);
     const newUser = await authService.registerUser({
       username,
       email,
@@ -202,10 +208,32 @@ const login = async (req, res) => {
         );
     }
 
-    const { email, password } = req.body;
-    const user = await UserAuth.findOne({ email });
+    const cleanEmail = String(req.body.email || '').trim().toLowerCase();
+    const { password } = req.body;
+    const user = await UserAuth.findOne({ email: cleanEmail, isDeleted: { $ne: true } });
 
-    if (!user || user.isDeleted || user.isBan || user.isDeactivated || !(await user.matchPassword(password))) {
+    if (!user) {
+      const deletedUser = await UserAuth.findOne({
+        isDeleted: true,
+        deletedOriginalEmail: cleanEmail,
+      });
+      if (deletedUser && (await deletedUser.matchPassword(password))) {
+        return res.status(401).json(
+          errorResponse(
+            {
+              message: 'This account was deleted. Please sign up to create a new account.',
+              code: 'ACCOUNT_DELETED',
+            },
+            401
+          )
+        );
+      }
+      return res
+        .status(401)
+        .json(errorResponse({ message: 'Invalid email or password.' }, 401));
+    }
+
+    if (user.isBan || user.isDeactivated || !(await user.matchPassword(password))) {
       return res
         .status(401)
         .json(errorResponse({ message: "Invalid email or password." }, 401));
@@ -226,6 +254,7 @@ const login = async (req, res) => {
         username: user.username,
         email: user.email,
         isEmailVerified: user.isEmailVerified,
+        requiresEmailVerification: true,
         createdAt: user.createdAt,
       };
       return res
@@ -330,8 +359,8 @@ const sendEmailVerification = async (req, res) => {
       );
     }
 
-    const { email } = req.body;
-    const user = await UserAuth.findOne({ email, isDeleted: false, isEmailVerified: false });
+    const email = String(req.body.email || '').trim().toLowerCase();
+    const user = await UserAuth.findOne({ email, isDeleted: { $ne: true }, isEmailVerified: false });
     if (!user) return res.json(successResponse({}, 'If eligible, a code will be sent.'));
     const otp = createOtp(); await saveEmailVerificationToken(user._id, otp);
 
@@ -386,7 +415,7 @@ const verifyEmail = async (req, res) => {
 
     const { userId, otp } = req.body;
     const user = await UserAuth.findById(userId);
-    if (!user) {
+    if (!user || user.isDeleted || user.isBan || user.isDeactivated) {
       return res
         .status(404)
         .json(errorResponse({ message: "User not found." }, 404));

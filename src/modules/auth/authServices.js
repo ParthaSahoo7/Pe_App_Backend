@@ -19,6 +19,10 @@ import {
   hasRelayPrefixUsername,
   sanitizeAppleNamePart,
 } from './appleProfileHelper.js';
+import {
+  archiveDeletedUsersForIdentity,
+  resolveAvailableUsername,
+} from './deletedAccountHelper.js';
 
 const generate6DigitToken = () => {
   return Math.floor(100000 + Math.random() * 900000).toString();
@@ -63,7 +67,9 @@ const googleAuth = async (googleProfile) => {
     if (!googleProfile.email || googleProfile.email_verified !== true) throw httpError(401, 'A verified Google email is required.');
     let user = await UserAuth.findOne({ email: googleProfile.email, isDeleted: false });
     if (!user) {
-        const username = googleProfile.email.split('@')[0].toLowerCase();
+        const baseUsername = googleProfile.email.split('@')[0].toLowerCase();
+        await archiveDeletedUsersForIdentity(UserAuth, { email: googleProfile.email, username: baseUsername });
+        const username = await resolveAvailableUsername(UserAuth, baseUsername);
         user = new UserAuth({
             username,
             email: googleProfile.email,
@@ -88,6 +94,7 @@ const appleAuth = async (appleProfile) => {
     const lastName = sanitizeAppleNamePart(appleProfile.family_name);
     let user = await UserAuth.findOne({ email: appleProfile.email, isDeleted: false });
     if (!user) {
+        await archiveDeletedUsersForIdentity(UserAuth, { email: appleProfile.email });
         const username = await generateUniqueAppleUsername(
             {
                 email: appleProfile.email,
