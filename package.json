@@ -10,6 +10,7 @@
     "reconcile:purchases": "node scripts/reconcile-purchases.js",
     "reconcile:ingest": "node scripts/reconcile-ingest.js",
     "reconcile:orders": "node scripts/expire-orders.js",
+    "purge:deleted": "node scripts/purge-deleted-accounts.js",
     "deliver:pushes": "node scripts/deliver-pushes.js",
     "seed:admin": "node scripts/seed-admin.js",
     "seed:artists": "node scripts/seed-artists.js",

@@ -65,6 +65,38 @@ const UserAuthSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    deletedAt: {
+      type: Date,
+      default: null,
+    },
+    deletedBy: {
+      type: String,
+      enum: ["self", "admin", null],
+      default: null,
+    },
+    deletedOriginalEmail: {
+      type: String,
+      lowercase: true,
+      trim: true,
+      default: null,
+    },
+    deletedOriginalUsername: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    purgeAfter: {
+      type: Date,
+      default: null,
+    },
+    isPiiPurged: {
+      type: Boolean,
+      default: false,
+    },
+    purgedAt: {
+      type: Date,
+      default: null,
+    },
     isDeactivated: {
       type: Boolean,
       default: false,

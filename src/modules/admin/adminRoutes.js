@@ -89,6 +89,15 @@ import { mongoLogTransport } from '../../config/logger.js';
 import HeroBanner from '../../models/HeroBanner.js';
 import RadioStation from '../../models/RadioStation.js';
 import { sanitizeStreamUrl } from '../../domain/radioCatalog.js';
+import Address from '../../models/Address.js';
+import EmailVerificationToken from '../../models/EmailVerificationToken.js';
+import PasswordResetToken from '../../models/PasswordResetToken.js';
+import {
+  buildArchivedAccountPatch,
+  purgeDeletedUserPii,
+  resolveAvailableUsername,
+  revokeUserAuthArtifacts,
+} from '../auth/deletedAccountHelper.js';
 import Notification from '../../models/Notification.js';
 import {httpError} from '../../utils/security.js';
 import { invalidateCache } from '../../utils/cache.js';
@@ -2178,13 +2187,14 @@ router.get('/users/directory', action(async (req, res) => {
     verifiedUsers,
     bannedUsers,
     deactivatedUsers,
+    deletedUsers,
     artistCount,
     adminCount,
     newLast7d,
   ] = await Promise.all([
     User.find(filter)
       .select(
-        'username firstName lastName email countryCode phoneNumber role adminPermissions isEmailVerified isPhoneVerified isBan isDeactivated tokenVersion createdAt updatedAt'
+        'username firstName lastName email countryCode phoneNumber role adminPermissions isEmailVerified isPhoneVerified isBan isDeactivated isDeleted deletedAt deletedBy deletedOriginalEmail deletedOriginalUsername purgeAfter isPiiPurged purgedAt tokenVersion createdAt updatedAt'
       )
       .sort(sort)
       .skip((page - 1) * limit)
@@ -2195,6 +2205,7 @@ router.get('/users/directory', action(async (req, res) => {
     User.countDocuments({ ...baseNotDeleted, isEmailVerified: true }),
     User.countDocuments({ ...baseNotDeleted, isBan: true }),
     User.countDocuments({ ...baseNotDeleted, isBan: { $ne: true }, isDeactivated: true }),
+    User.countDocuments({ isDeleted: true }),
     User.countDocuments({ ...baseNotDeleted, role: 'artist' }),
     User.countDocuments({ ...baseNotDeleted, role: 'admin' }),
     User.countDocuments({ ...baseNotDeleted, createdAt: { $gte: sevenDaysAgo } }),
@@ -2216,6 +2227,7 @@ router.get('/users/directory', action(async (req, res) => {
         unverifiedUsers: Math.max(0, totalUsers - verifiedUsers),
         bannedUsers,
         deactivatedUsers,
+        deletedUsers,
         artistCount,
         adminCount,
         newLast7d,
@@ -2229,7 +2241,7 @@ router.get('/users/export', action(async (req, res) => {
   const sort = resolveUsersSort(req.query.sort);
   const rawUsers = await User.find(filter)
     .select(
-      'username firstName lastName email countryCode phoneNumber role isEmailVerified isBan isDeactivated createdAt'
+      'username firstName lastName email countryCode phoneNumber role isEmailVerified isBan isDeactivated isDeleted deletedAt deletedOriginalEmail deletedOriginalUsername purgeAfter isPiiPurged purgedAt createdAt'
     )
     .sort(sort)
     .limit(2000)
@@ -2245,9 +2257,9 @@ router.get('/users/export', action(async (req, res) => {
 
 router.get('/users/:id', action(async (req, res) => {
   const userId = id(req.params.id);
-  const user = await User.findOne({ _id: userId, isDeleted: { $ne: true } })
+  const user = await User.findOne({ _id: userId })
     .select(
-      'username firstName lastName email countryCode phoneNumber role adminPermissions isEmailVerified isPhoneVerified isBan isDeactivated tokenVersion createdAt updatedAt'
+      'username firstName lastName email countryCode phoneNumber role adminPermissions isEmailVerified isPhoneVerified isBan isDeactivated isDeleted deletedAt deletedBy deletedOriginalEmail deletedOriginalUsername purgeAfter isPiiPurged purgedAt tokenVersion createdAt updatedAt'
     )
     .lean();
   if (!user) throw httpError(404, 'User not found.');
@@ -2425,20 +2437,143 @@ router.delete('/users/:id', action(async (req, res) => {
     req,
     'user.delete',
     userId,
-    ['isDeleted', 'isDeactivated'],
+    ['isDeleted', 'isDeactivated', 'deletedAt', 'purgeAfter'],
     async (session) => {
-      const user = await User.findOneAndUpdate(
-        { _id: userId, isDeleted: { $ne: true } },
-        { $set: { isDeleted: true, isDeactivated: true }, $inc: { tokenVersion: 1 } },
+      const existing = await User.findOne({ _id: userId, isDeleted: { $ne: true } })
+        .select('username email deletedOriginalEmail deletedOriginalUsername')
+        .session(session)
+        .lean();
+      if (!existing) throw httpError(404, 'User not found.');
+      const archivedPatch = buildArchivedAccountPatch(userId, existing, { deletedBy: 'admin' });
+      const user = await User.findByIdAndUpdate(
+        userId,
+        { $set: archivedPatch, $inc: { tokenVersion: 1 } },
         { new: true, session }
-      ).select('username email isDeleted');
-      if (!user) throw httpError(404, 'User not found.');
+      ).select('username email isDeleted deletedAt purgeAfter deletedOriginalEmail');
       await UserProfile.findOneAndUpdate({ userId }, { $set: { status: 'deleted' } }, { session });
-      await Session.updateMany({ userId, isActive: true }, { $set: { isActive: false } }, { session });
+      await revokeUserAuthArtifacts(
+        userId,
+        { Session, EmailVerificationToken, PasswordResetToken, Device },
+        session
+      );
       return user;
     }
   );
   res.json({ data: { deleted: true, _id: deletedUser._id } });
+}));
+
+router.post('/users/:id/restore', action(async (req, res) => {
+  const userId = id(req.params.id);
+  const restored = await audited(
+    req,
+    'user.restore',
+    userId,
+    ['isDeleted', 'isDeactivated', 'email', 'username'],
+    async (session) => {
+      const deletedUser = await User.findOne({ _id: userId, isDeleted: true })
+        .select(
+          'username email isBan deletedOriginalEmail deletedOriginalUsername isPiiPurged'
+        )
+        .session(session)
+        .lean();
+      if (!deletedUser) throw httpError(404, 'Deleted user not found.');
+      if (deletedUser.isPiiPurged || !deletedUser.deletedOriginalEmail) {
+        throw httpError(
+          400,
+          'This account has already been PII-purged and cannot be restored.'
+        );
+      }
+
+      const emailTaken = await User.findOne({
+        _id: { $ne: userId },
+        email: deletedUser.deletedOriginalEmail,
+      })
+        .select('_id isDeleted')
+        .session(session)
+        .lean();
+      if (emailTaken) {
+        throw httpError(
+          409,
+          'That email is already claimed by another account and cannot be restored.'
+        );
+      }
+
+      const baseUsername =
+        deletedUser.deletedOriginalUsername ||
+        deletedUser.deletedOriginalEmail.split('@')[0];
+      const restoredUsername = await resolveAvailableUsername(User, baseUsername);
+
+      const user = await User.findByIdAndUpdate(
+        userId,
+        {
+          $set: {
+            email: deletedUser.deletedOriginalEmail,
+            username: restoredUsername,
+            isDeleted: false,
+            isDeactivated: false,
+            deletedAt: null,
+            deletedBy: null,
+            deletedOriginalEmail: null,
+            deletedOriginalUsername: null,
+            purgeAfter: null,
+            isPiiPurged: false,
+            purgedAt: null,
+          },
+          $inc: { tokenVersion: 1 },
+        },
+        { new: true, session }
+      ).select('username email isDeleted isDeactivated isBan');
+
+      await UserProfile.findOneAndUpdate(
+        { userId },
+        { $set: { status: deletedUser.isBan ? 'suspended' : 'active' } },
+        { session }
+      );
+
+      return user;
+    }
+  );
+  res.json({ data: { restored: true, user: restored } });
+}));
+
+router.post('/users/:id/purge', action(async (req, res) => {
+  const userId = id(req.params.id);
+  const purged = await audited(
+    req,
+    'user.purge',
+    userId,
+    ['isPiiPurged', 'purgedAt', 'deletedOriginalEmail'],
+    async (session) => {
+      const existing = await User.findById(userId)
+        .select('_id username email deletedOriginalUsername isDeleted isPiiPurged')
+        .session(session)
+        .lean();
+      if (!existing) throw httpError(404, 'User not found.');
+      if (!existing.isDeleted) {
+        throw httpError(400, 'Delete the account first before purging personal data.');
+      }
+
+      const result = await purgeDeletedUserPii(
+        userId,
+        {
+          UserAuth: User,
+          UserProfile,
+          Address,
+          Session,
+          EmailVerificationToken,
+          PasswordResetToken,
+          Device,
+        },
+        { session }
+      );
+      return {
+        _id: existing._id,
+        username: existing.deletedOriginalUsername || existing.username,
+        purgedAt: result.purgedAt,
+      };
+    }
+  );
+  res.json({ data: { purged: true, _id: purged._id, purgedAt: purged.purgedAt } });
 }));
 router.get('/audit', action(async (req, res) => {
   const {

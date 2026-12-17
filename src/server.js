@@ -43,6 +43,11 @@ const startServer = async () => {
       import('./modules/push/pushScheduler.js')
         .then(({ triggerPushScheduler }) => triggerPushScheduler())
         .catch(() => {});
+
+      // Daily sweep to scrub PII from soft-deleted accounts past their 30-day retention window
+      import('./modules/auth/deletedAccountPurgeJob.js')
+        .then(({ scheduleDeletedAccountPurge }) => scheduleDeletedAccountPurge())
+        .catch(() => {});
     });
   } catch (serverError) {
     logger.error('❌ Failed to start server:', serverError);
