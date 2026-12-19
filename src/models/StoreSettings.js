@@ -31,6 +31,17 @@ const StoreSettingsSchema = new mongoose.Schema(
     lowStockThreshold: { type: Number, default: 5, min: 0, max: 500 },
     customerSelfCancelEnabled: { type: Boolean, default: true },
     selfCancelWindowMinutes: { type: Number, default: 60, min: 0, max: 10080 },
+    autoPromoRules: {
+      subscriberPerksEnabled: { type: Boolean, default: false },
+      tierDiscountPercent: {
+        gold: { type: Number, default: 5, min: 0, max: 50 },
+        platinum: { type: Number, default: 10, min: 0, max: 50 },
+        diamond: { type: Number, default: 15, min: 0, max: 50 },
+      },
+      subscriberFreeShipping: { type: Boolean, default: false },
+      cartThresholdCents: { type: Number, default: 0, min: 0, max: 10_000_000 },
+      cartThresholdDiscountPercent: { type: Number, default: 0, min: 0, max: 50 },
+    },
   },
   { timestamps: true }
 );

@@ -20,6 +20,13 @@ export function buildDefaultStoreSettings() {
     lowStockThreshold: 5,
     customerSelfCancelEnabled: true,
     selfCancelWindowMinutes: 60,
+    autoPromoRules: {
+      subscriberPerksEnabled: false,
+      tierDiscountPercent: { gold: 5, platinum: 10, diamond: 15 },
+      subscriberFreeShipping: false,
+      cartThresholdCents: 0,
+      cartThresholdDiscountPercent: 0,
+    },
   };
 }
 
@@ -33,7 +40,63 @@ export async function loadStoreSettings() {
   return doc || defaults;
 }
 
-export function computeShippingFromSettings(taxableSubtotalCents, settings) {
+/**
+ * Computes automatic subscriber tier and cart-threshold merch discounts/shipping perks.
+ */
+export function resolveAutomaticCartPerk({
+  subtotalCents = 0,
+  storeSettings = {},
+  activePlanName = '',
+} = {}) {
+  const cleanSubtotal = Math.max(0, Number(subtotalCents) || 0);
+  const rules = storeSettings?.autoPromoRules || {};
+
+  let tierPercent = 0;
+  let tierLabel = '';
+  const planKey = String(activePlanName || '').trim().toLowerCase();
+  const isPaidSubscriber = Boolean(planKey && planKey !== 'free');
+
+  if (rules.subscriberPerksEnabled && isPaidSubscriber) {
+    const tierMap = rules.tierDiscountPercent || {};
+    const matched = Math.max(0, Math.min(50, Number(tierMap[planKey] ?? 0)));
+    if (matched > 0) {
+      tierPercent = matched;
+      tierLabel = `${activePlanName} Member Perk (${matched}% off)`;
+    }
+  }
+
+  let thresholdPercent = 0;
+  let thresholdLabel = '';
+  const thresholdCents = Math.max(0, Number(rules.cartThresholdCents) || 0);
+  const rawThresholdPct = Math.max(0, Math.min(50, Number(rules.cartThresholdDiscountPercent) || 0));
+  if (thresholdCents > 0 && rawThresholdPct > 0 && cleanSubtotal >= thresholdCents) {
+    thresholdPercent = rawThresholdPct;
+    thresholdLabel = `Spend $${(thresholdCents / 100).toFixed(0)}+ Bonus (${rawThresholdPct}% off)`;
+  }
+
+  const bestPercent = Math.max(tierPercent, thresholdPercent);
+  const autoDiscountLabel =
+    bestPercent <= 0 ? '' : tierPercent >= thresholdPercent ? tierLabel : thresholdLabel;
+  const autoDiscountCents =
+    bestPercent > 0 ? Math.round((cleanSubtotal * bestPercent) / 100) : 0;
+
+  const subscriberFreeShippingApplied = Boolean(
+    rules.subscriberPerksEnabled && rules.subscriberFreeShipping && isPaidSubscriber
+  );
+
+  return {
+    autoDiscountCents,
+    autoDiscountPercent: bestPercent,
+    autoDiscountLabel,
+    subscriberFreeShippingApplied,
+  };
+}
+
+export function computeShippingFromSettings(
+  taxableSubtotalCents,
+  settings,
+  { subscriberFreeShippingApplied = false } = {}
+) {
   const shippingLabel = (settings?.shippingLabel || 'US Standard Shipping').trim();
   if (!settings?.shippingEnabled) {
     return {
@@ -47,11 +110,14 @@ export function computeShippingFromSettings(taxableSubtotalCents, settings) {
 
   const threshold = Math.max(0, Number(settings.freeShippingThresholdCents) || 0);
   const flatRate = Math.max(0, Number(settings.shippingFlatRateCents) || 0);
-  const freeShippingApplied = threshold > 0 && taxableSubtotalCents >= threshold;
+  const freeShippingApplied =
+    Boolean(subscriberFreeShippingApplied) || (threshold > 0 && taxableSubtotalCents >= threshold);
 
   return {
     shippingEnabled: true,
-    shippingLabel,
+    shippingLabel: subscriberFreeShippingApplied
+      ? `${shippingLabel} (Member Free)`
+      : shippingLabel,
     shippingCents: freeShippingApplied ? 0 : flatRate,
     freeShippingApplied,
     freeShippingThresholdCents: threshold,
@@ -64,12 +130,18 @@ export function computeFlatTaxCents(taxableSubtotalCents, settings) {
   return Math.round((Math.max(0, taxableSubtotalCents) * rate) / 100);
 }
 
-export async function quoteOrder(items, address, { discountCents = 0 } = {}) {
+export async function quoteOrder(
+  items,
+  address,
+  { discountCents = 0, subscriberFreeShippingApplied = false } = {}
+) {
   const settings = await loadStoreSettings();
   const subtotalCents = items.reduce((sum, item) => sum + item.unitPriceCents * item.quantity, 0);
   const taxableSubtotalCents = Math.max(0, subtotalCents - Math.max(0, Number(discountCents) || 0));
 
-  const shippingQuote = computeShippingFromSettings(taxableSubtotalCents, settings);
+  const shippingQuote = computeShippingFromSettings(taxableSubtotalCents, settings, {
+    subscriberFreeShippingApplied,
+  });
   const taxLabel = (settings.taxLabel || 'Estimated Sales Tax').trim();
   const taxRatePercent = Math.max(0, Math.min(50, Number(settings.taxRatePercent) || 0));
 

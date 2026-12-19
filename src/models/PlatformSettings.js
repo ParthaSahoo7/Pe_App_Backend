@@ -107,6 +107,19 @@ const PlatformSettingsSchema = new mongoose.Schema(
       merchArtistSharePercent: { type: Number, default: 80, min: 0, max: 100 },
       minimumPayoutUsd: { type: Number, default: 50, min: 0, max: 10000 },
     },
+
+    // Real-Time Ops Alerts & Daily Executive Digest
+    opsAlerts: {
+      enabled: { type: Boolean, default: false },
+      webhookUrl: { type: String, default: '', trim: true },
+      alertEmail: { type: String, default: '', trim: true },
+      notifyOnReport: { type: Boolean, default: true },
+      notifyOnTranscodeFail: { type: Boolean, default: true },
+      notifyOnOutOfStock: { type: Boolean, default: true },
+      dailyDigestEnabled: { type: Boolean, default: false },
+      dailyDigestHourUtc: { type: Number, default: 14, min: 0, max: 23 },
+      lastDigestDate: { type: String, default: '' },
+    },
   },
   { timestamps: true }
 );

@@ -117,7 +117,10 @@ export async function listPublicAlbums({ page = 1, limit = 20, type = '', artist
     ];
   }
 
-  const sortOrder = sort === 'trending' ? { playCount: -1, releaseDate: -1, _id: -1 } : { releaseDate: -1, _id: -1 };
+  const sortOrder =
+    sort === 'trending'
+      ? { editorialPriority: -1, playCount: -1, releaseDate: -1, _id: -1 }
+      : { editorialPriority: -1, releaseDate: -1, _id: -1 };
   const rows = await Album.find(query)
     .populate('artist', 'name profilePicture')
     .sort(sortOrder)

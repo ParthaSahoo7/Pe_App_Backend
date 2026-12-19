@@ -107,7 +107,7 @@ const getUserPlaylists = async (userId, queryParams, log) => {
   const playlists = await Playlist.find(query)
     .populate(buildPlaylistMediaPopulate('title type thumbnailUrl duration streamUrl mediaUrl'))
     .populate('createdBy', 'username email role')
-    .sort({ createdAt: -1 }).limit(100);
+    .sort({ isFeatured: -1, editorialPriority: -1, createdAt: -1 }).limit(100);
 
   return playlists.map(withResolvedPlaylistCover);
 };

@@ -40,6 +40,7 @@ import {
   parseAnalyticsWindow,
   sanitizeCsvCell,
 } from './analyticsHelpers.js';
+import { formatFinanceTaxCsv, queryFinanceAnalytics } from './financeService.js';
 
 const router = express.Router();
 const action = (fn) => (req, res, next) => Promise.resolve(fn(req, res)).catch(next);
@@ -1731,7 +1732,15 @@ router.get('/radio', action(async (req, res) => {
 }));
 
 /**
- * GET /api/v1/admin/analytics/export?scope=media|artists|albums&window=...
+ * GET /api/v1/admin/analytics/finance?window=7d|28d|90d|all
+ */
+router.get('/finance', action(async (req, res) => {
+  const data = await queryFinanceAnalytics({ windowParam: req.query.window || '28d' });
+  res.json({ data });
+}));
+
+/**
+ * GET /api/v1/admin/analytics/export?scope=media|artists|albums|finance&window=...
  */
 router.get('/export', action(async (req, res) => {
   const scope =
@@ -1739,13 +1748,22 @@ router.get('/export', action(async (req, res) => {
       ? 'artists'
       : req.query.scope === 'albums'
       ? 'albums'
+      : req.query.scope === 'finance'
+      ? 'finance'
       : 'media';
   const windowParam = req.query.window || '28d';
 
   let headers = [];
   let rows = [];
 
-  if (scope === 'albums') {
+  if (scope === 'finance') {
+    const ledger = await queryFinanceAnalytics({ windowParam });
+    const csvBody = formatFinanceTaxCsv(ledger);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="finance_tax_ledger_${windowParam}.csv"`);
+    res.send(csvBody);
+    return;
+  } else if (scope === 'albums') {
     const result = await queryAlbumsAnalytics({
       search: req.query.search,
       albumType: req.query.albumType || req.query.type,

@@ -73,6 +73,21 @@ const RadioStationSchema = new Schema(
         ref: 'Media',
       },
     ],
+    autoRotateTracks: {
+      type: Boolean,
+      default: false,
+    },
+    schedules: [
+      {
+        name: { type: String, trim: true, maxlength: 80, default: '' },
+        badge: { type: String, trim: true, maxlength: 30, default: '' },
+        genre: { type: String, trim: true, maxlength: 40, default: '' },
+        startHourUtc: { type: Number, min: 0, max: 23, required: true },
+        endHourUtc: { type: Number, min: 0, max: 23, required: true },
+        playlistId: { type: Schema.Types.ObjectId, ref: 'Playlist' },
+        curatedMediaIds: [{ type: Schema.Types.ObjectId, ref: 'Media' }],
+      },
+    ],
     isActive: {
       type: Boolean,
       default: true,

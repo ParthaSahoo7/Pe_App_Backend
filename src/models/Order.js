@@ -50,6 +50,8 @@ const schema = new mongoose.Schema(
     taxLabel: { type: String, default: 'Estimated Sales Tax' },
     discountCents: { type: Number, default: 0 },
     couponCode: String,
+    autoDiscountCents: { type: Number, default: 0 },
+    autoDiscountLabel: { type: String, default: '' },
     currency: { type: String, default: 'usd' },
     addressSnapshot: { type: mongoose.Schema.Types.Mixed, required: true },
     billingSameAsShipping: { type: Boolean, default: true },

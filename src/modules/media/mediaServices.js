@@ -348,7 +348,7 @@ const getAllMedia = async (userId, queryParams) => {
 
   const limit = Math.min(100, Math.max(1, Number(queryParams.limit) || 30));
   const page = Math.max(1, Number(queryParams.page) || 1);
-  return await Media.find(query).select('-s3KeyOriginal -downloadS3Key -mediaUrl -uploadId -mediaConvertJobId -reviewNote -reviewedBy').sort({ releaseDate: -1, _id: -1 }).skip((page - 1) * limit).limit(limit).populate('uploadedBy', 'username').populate('artist', 'name profilePicture bio');
+  return await Media.find(query).select('-s3KeyOriginal -downloadS3Key -mediaUrl -uploadId -mediaConvertJobId -reviewNote -reviewedBy').sort({ editorialPriority: -1, releaseDate: -1, _id: -1 }).skip((page - 1) * limit).limit(limit).populate('uploadedBy', 'username').populate('artist', 'name profilePicture bio');
 };
 
 const getAllMediaVariant = async (mediaId) => {

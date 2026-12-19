@@ -78,33 +78,52 @@ async function loadPublicAudioCatalog() {
     .lean();
 }
 
+const RADIO_MEDIA_SELECT = 'title type thumbnailUrl mediaUrl isPremium genres tags duration artistName artist uploadedBy';
+const RADIO_MEDIA_POPULATE = [
+  { path: 'artist', select: 'name stageName avatar' },
+  { path: 'uploadedBy', select: 'username' },
+];
+
+function populateStationQuery(query) {
+  return query
+    .populate({
+      path: 'curatedMediaIds',
+      match: publicMedia(),
+      select: RADIO_MEDIA_SELECT,
+      populate: RADIO_MEDIA_POPULATE,
+    })
+    .populate({
+      path: 'playlistId',
+      populate: {
+        path: 'mediaItems',
+        match: publicMedia(),
+        select: RADIO_MEDIA_SELECT,
+        populate: RADIO_MEDIA_POPULATE,
+      },
+    })
+    .populate({
+      path: 'schedules.curatedMediaIds',
+      match: publicMedia(),
+      select: RADIO_MEDIA_SELECT,
+      populate: RADIO_MEDIA_POPULATE,
+    })
+    .populate({
+      path: 'schedules.playlistId',
+      populate: {
+        path: 'mediaItems',
+        match: publicMedia(),
+        select: RADIO_MEDIA_SELECT,
+        populate: RADIO_MEDIA_POPULATE,
+      },
+    });
+}
+
 // Public: Get all active radio stations with populated tracks / stream config
 router.get(
   '/stations',
   action(async (_req, res) => {
     const [stations, catalogMedia, liveCounts] = await Promise.all([
-      RadioStation.find({ isActive: true })
-        .populate({
-          path: 'curatedMediaIds',
-          match: publicMedia(),
-          select: 'title type thumbnailUrl mediaUrl isPremium genres tags duration artistName artist uploadedBy',
-          populate: [
-            { path: 'artist', select: 'name stageName avatar' },
-            { path: 'uploadedBy', select: 'username' },
-          ],
-        })
-        .populate({
-          path: 'playlistId',
-          populate: {
-            path: 'mediaItems',
-            match: publicMedia(),
-            select: 'title type thumbnailUrl mediaUrl isPremium genres tags duration artistName artist uploadedBy',
-            populate: [
-              { path: 'artist', select: 'name stageName avatar' },
-              { path: 'uploadedBy', select: 'username' },
-            ],
-          },
-        })
+      populateStationQuery(RadioStation.find({ isActive: true }))
         .sort({ order: 1, createdAt: 1 })
         .lean(),
       loadPublicAudioCatalog(),
@@ -127,29 +146,7 @@ router.get(
       throw httpError(400, 'Invalid station ID.');
     }
     const [station, catalogMedia] = await Promise.all([
-      RadioStation.findById(req.params.id)
-        .populate({
-          path: 'curatedMediaIds',
-          match: publicMedia(),
-          select: 'title type thumbnailUrl mediaUrl isPremium genres tags duration artistName artist uploadedBy',
-          populate: [
-            { path: 'artist', select: 'name stageName avatar' },
-            { path: 'uploadedBy', select: 'username' },
-          ],
-        })
-        .populate({
-          path: 'playlistId',
-          populate: {
-            path: 'mediaItems',
-            match: publicMedia(),
-            select: 'title type thumbnailUrl mediaUrl isPremium genres tags duration artistName artist uploadedBy',
-            populate: [
-              { path: 'artist', select: 'name stageName avatar' },
-              { path: 'uploadedBy', select: 'username' },
-            ],
-          },
-        })
-        .lean(),
+      populateStationQuery(RadioStation.findById(req.params.id)).lean(),
       loadPublicAudioCatalog(),
     ]);
 
@@ -169,33 +166,9 @@ router.post(
       throw httpError(400, 'Invalid station ID.');
     }
     const [station, catalogMedia] = await Promise.all([
-      RadioStation.findByIdAndUpdate(
-        req.params.id,
-        { $inc: { tuneCount: 1 } },
-        { new: true }
-      )
-        .populate({
-          path: 'curatedMediaIds',
-          match: publicMedia(),
-          select: 'title type thumbnailUrl mediaUrl isPremium genres tags duration artistName artist uploadedBy',
-          populate: [
-            { path: 'artist', select: 'name stageName avatar' },
-            { path: 'uploadedBy', select: 'username' },
-          ],
-        })
-        .populate({
-          path: 'playlistId',
-          populate: {
-            path: 'mediaItems',
-            match: publicMedia(),
-            select: 'title type thumbnailUrl mediaUrl isPremium genres tags duration artistName artist uploadedBy',
-            populate: [
-              { path: 'artist', select: 'name stageName avatar' },
-              { path: 'uploadedBy', select: 'username' },
-            ],
-          },
-        })
-        .lean(),
+      populateStationQuery(
+        RadioStation.findByIdAndUpdate(req.params.id, { $inc: { tuneCount: 1 } }, { new: true })
+      ).lean(),
       loadPublicAudioCatalog(),
     ]);
 
