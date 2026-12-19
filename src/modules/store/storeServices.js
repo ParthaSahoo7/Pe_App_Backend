@@ -9,6 +9,7 @@ import Coupon from '../../models/Coupon.js';
 import ProductReview from '../../models/ProductReview.js';
 import UserProfile from '../../models/UserProfile.js';
 import UserAuth from '../../models/UserAuth.js';
+import UserSubscription from '../../models/UserSubscription.js';
 import CourierIntegration from '../../models/CourierIntegration.js';
 import Notification from '../../models/Notification.js';
 import { httpError } from '../../utils/security.js';
@@ -23,7 +24,8 @@ import {
   buildCarrierTrackingUrl,
   normalizeExternalOrderStatus,
 } from './courierService.js';
-import { loadStoreSettings, quoteOrder } from './taxService.js';
+import { loadStoreSettings, quoteOrder, resolveAutomaticCartPerk } from './taxService.js';
+import { dispatchOpsAlert } from '../admin/opsAlertService.js';
 import { sendOrderFulfillmentEmail } from '../../utils/emailServices.js';
 import { resolveOrderBilling } from '../../utils/addressBilling.js';
 import { getBlockedContext } from '../safety/safetyHelpers.js';
@@ -48,6 +50,7 @@ const fields = (data) =>
       'bundleMedia',
       'bundleDiscountPercent',
       'isFeatured',
+      'editorialPriority',
       'rating',
       'reviewsCount',
     ]
@@ -66,7 +69,7 @@ const getAllProducts = () =>
   Product.find({ isActive: { $ne: false } })
     .populate('artist', 'name avatar thumbnailUrl')
     .populate('bundleMedia', 'title coverImageUrl audioUrl duration')
-    .sort({ isFeatured: -1, createdAt: -1 })
+    .sort({ isFeatured: -1, editorialPriority: -1, createdAt: -1 })
     .limit(100)
     .lean();
 const getProductById = (id) =>
@@ -202,6 +205,20 @@ async function resolveCouponDiscount(couponCode, subtotalCents, { incrementUsage
   return { discountCents, appliedCouponCode: coupon.code, coupon };
 }
 
+async function resolveActiveSubscriberPlanName(userId) {
+  if (!userId) return '';
+  const activeSub = await UserSubscription.findOne({
+    userId,
+    status: { $in: ['active', 'grace'] },
+    endDate: { $gt: new Date() },
+  })
+    .populate('subscriptionId', 'name')
+    .sort({ endDate: -1 })
+    .lean()
+    .catch(() => null);
+  return String(activeSub?.subscriptionId?.name || '').trim();
+}
+
 const quoteCart = async (user, { addressId, couponCode } = {}) => {
   await releaseExpiredPendingOrders(user);
   const cart = await Cart.findOne({ user }).populate('items.product').lean();
@@ -210,6 +227,9 @@ const quoteCart = async (user, { addressId, couponCode } = {}) => {
     return {
       subtotalCents: 0,
       discountCents: 0,
+      couponDiscountCents: 0,
+      autoDiscountCents: 0,
+      autoDiscountLabel: '',
       shippingCents: 0,
       taxCents: 0,
       totalCents: 0,
@@ -221,10 +241,18 @@ const quoteCart = async (user, { addressId, couponCode } = {}) => {
 
   const items = orderLines(validRows);
   const subtotalCents = items.reduce((sum, it) => sum + it.unitPriceCents * it.quantity, 0);
-  const { discountCents, appliedCouponCode } = await resolveCouponDiscount(
-    couponCode,
-    subtotalCents
-  );
+  const [couponResult, storeSettings, activePlanName] = await Promise.all([
+    resolveCouponDiscount(couponCode, subtotalCents),
+    loadStoreSettings(),
+    resolveActiveSubscriberPlanName(user),
+  ]);
+  const { discountCents: couponDiscountCents, appliedCouponCode } = couponResult;
+  const autoPerk = resolveAutomaticCartPerk({
+    subtotalCents,
+    storeSettings,
+    activePlanName,
+  });
+  const discountCents = Math.min(subtotalCents, couponDiscountCents + autoPerk.autoDiscountCents);
 
   let address = null;
   if (addressId && mongoose.isValidObjectId(addressId)) {
@@ -236,8 +264,10 @@ const quoteCart = async (user, { addressId, couponCode } = {}) => {
       (await Address.findOne({ user, isDeleted: false }).lean());
   }
 
-  const { quoteOrder } = await import('./taxService.js');
-  const quoted = await quoteOrder(items, address, { discountCents });
+  const quoted = await quoteOrder(items, address, {
+    discountCents,
+    subscriberFreeShippingApplied: autoPerk.subscriberFreeShippingApplied,
+  });
 
   const totalCents = Math.max(
     0,
@@ -246,6 +276,9 @@ const quoteCart = async (user, { addressId, couponCode } = {}) => {
   return {
     subtotalCents,
     discountCents,
+    couponDiscountCents,
+    autoDiscountCents: autoPerk.autoDiscountCents,
+    autoDiscountLabel: autoPerk.autoDiscountLabel,
     shippingEnabled: quoted.shippingEnabled,
     shippingLabel: quoted.shippingLabel,
     shippingCents: quoted.shippingCents,
@@ -323,11 +356,18 @@ const checkout = async (user, { addressId, checkoutKey, couponCode, billingSameA
         }
       }
       const subtotalCents = items.reduce((sum, item) => sum + item.unitPriceCents * item.quantity, 0);
-      const { discountCents, appliedCouponCode } = await resolveCouponDiscount(
+      const { discountCents: couponDiscountCents, appliedCouponCode } = await resolveCouponDiscount(
         couponCode,
         subtotalCents,
         { incrementUsage: true, session }
       );
+      const activePlanName = await resolveActiveSubscriberPlanName(user);
+      const autoPerk = resolveAutomaticCartPerk({
+        subtotalCents,
+        storeSettings,
+        activePlanName,
+      });
+      const discountCents = Math.min(subtotalCents, couponDiscountCents + autoPerk.autoDiscountCents);
 
       // A server-side quote provider must be configured; client-supplied tax/shipping are never trusted.
       const {
@@ -338,7 +378,10 @@ const checkout = async (user, { addressId, checkoutKey, couponCode, billingSameA
         shippingEnabled,
         shippingLabel,
         calculationId,
-      } = await quoteOrder(items, address, { discountCents });
+      } = await quoteOrder(items, address, {
+        discountCents,
+        subscriberFreeShippingApplied: autoPerk.subscriberFreeShippingApplied,
+      });
       const totalAmount = Math.max(0, (subtotalCents - discountCents + taxCents + shippingCents) / 100);
       const [created] = await Order.create(
         [
@@ -349,6 +392,8 @@ const checkout = async (user, { addressId, checkoutKey, couponCode, billingSameA
             subtotalCents,
             discountCents,
             couponCode: appliedCouponCode,
+            autoDiscountCents: autoPerk.autoDiscountCents,
+            autoDiscountLabel: autoPerk.autoDiscountLabel,
             taxCents,
             taxEnabled,
             taxLabel,
@@ -377,6 +422,27 @@ const checkout = async (user, { addressId, checkoutKey, couponCode, billingSameA
       order = created;
       await Cart.updateOne({ _id: cart._id }, { $set: { items: [] } }, { session });
     });
+
+    // Notify admins if any ordered product just dropped to zero stock
+    if (order?.items?.length) {
+      const productIds = order.items.map((it) => it.product).filter(Boolean);
+      void Product.find({ _id: { $in: productIds }, stock: { $lte: 0 } })
+        .select('name stock')
+        .lean()
+        .then((depleted) => {
+          if (depleted.length > 0) {
+            return dispatchOpsAlert({
+              type: 'out_of_stock',
+              title: `Merch Out of Stock: ${depleted.map((p) => p.name).join(', ')}`,
+              details: 'An order depleted remaining inventory to 0. Review Stock Alerts in Store Management.',
+              severity: 'warning',
+            });
+          }
+          return null;
+        })
+        .catch(() => {});
+    }
+
     return order;
   } finally {
     await session.endSession();

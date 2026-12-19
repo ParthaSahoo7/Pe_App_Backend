@@ -17,6 +17,7 @@ import SupportMessage from '../../models/SupportMessage.js';
 import transporter from '../../utils/emailTransporter.js';
 import { getSenderAddress } from '../../utils/emailServices.js';
 import { loadPlatformSettings } from '../admin/platformConfigService.js';
+import { dispatchOpsAlert } from '../admin/opsAlertService.js';
 import { buildSupportTicketCode, getBlockedContext } from './safetyHelpers.js';
 
 const router = express.Router();
@@ -355,6 +356,12 @@ router.post(
         reason,
         details: String(details || '').trim().slice(0, 2000),
         snapshot: meta.snapshot,
+      });
+      void dispatchOpsAlert({
+        type: 'report',
+        title: `New UGC Report (${targetType}): ${meta.snapshot?.title || targetId}`,
+        details: `Reason: ${reason}${details ? `\nDetails: ${String(details).slice(0, 300)}` : ''}\nReview in Admin Moderation to uphold the 24-hour SLA.`,
+        severity: 'critical',
       });
     }
 

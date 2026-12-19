@@ -111,6 +111,23 @@ import analyticsRoutes from './analyticsRoutes.js';
 import adminAlbumRoutes from '../album/adminAlbumRoutes.js';
 import Album from '../../models/Album.js';
 import { createPublicImagePresignedUpload, resolveAccessibleImageUrl } from '../../utils/s3ImageUrl.js';
+import {
+  bulkFulfillOrders,
+  bulkUpdateProductStock,
+  getAbandonedCarts,
+  getStoreInventoryAlerts,
+  sendCartRecovery,
+} from './storeOpsService.js';
+import { getOpsOverview, runOpsJob } from './opsScheduler.js';
+import { sendTestOpsAlert } from './opsAlertService.js';
+import {
+  getSubscriptionChurnRadar,
+  sendWinBackReminder,
+} from './subscriptionOpsService.js';
+import {
+  getEditorialMerchandisingOverview,
+  updateEditorialPlacement,
+} from './merchandisingService.js';
 
 const s3Client = new S3Client({ region: process.env.AWS_REGION });
 const router = express.Router();
@@ -574,6 +591,29 @@ router.get('/subscriptions', action(async (req, res) => {
       },
     },
   });
+}));
+
+router.get('/subscriptions/churn-radar', action(async (req, res) => {
+  const data = await getSubscriptionChurnRadar({ lookbackDays: req.query.days || 30 });
+  res.json({ data });
+}));
+
+router.post('/subscriptions/:id/winback', action(async (req, res) => {
+  const subId = id(req.params.id);
+  const data = await sendWinBackReminder({
+    userSubscriptionId: subId,
+    customMessage: req.body?.customMessage || '',
+    promoHint: req.body?.promoHint || '',
+  });
+  await Audit.create({
+    actor: req.user.userId,
+    action: 'subscription.winback_reminder',
+    target: String(subId),
+    targetType: 'subscription',
+    targetTitle: data.email || String(subId),
+    after: data,
+  }).catch(() => {});
+  res.json({ data });
 }));
 
 router.get('/subscriptions/:userId', action(async (req, res) => {
@@ -3259,8 +3299,8 @@ router.get('/radio-stations', action(async (req, res) => {
   res.json({ data: stations });
 }));
 
-router.post('/radio-stations', action(async (req, res) => {
-  const patch = pick(req.body, [
+function sanitizeRadioStationPatch(body = {}) {
+  const patch = pick(body, [
     'name',
     'frequency',
     'tagline',
@@ -3276,9 +3316,10 @@ router.post('/radio-stations', action(async (req, res) => {
     'curatedMediaIds',
     'isActive',
     'order',
+    'autoRotateTracks',
   ]);
-  if (!patch.name || typeof patch.name !== 'string' || !patch.name.trim()) {
-    throw httpError(400, 'Station name is required.');
+  if (patch.autoRotateTracks !== undefined) {
+    patch.autoRotateTracks = Boolean(patch.autoRotateTracks);
   }
   if (patch.streamUrl !== undefined) {
     const trimmed = String(patch.streamUrl || '').trim();
@@ -3289,6 +3330,36 @@ router.post('/radio-stations', action(async (req, res) => {
     } else {
       patch.streamUrl = '';
     }
+  }
+  if (Array.isArray(body.schedules)) {
+    patch.schedules = body.schedules
+      .filter((s) => s && typeof s === 'object')
+      .slice(0, 12)
+      .map((s) => {
+        const start = Math.max(0, Math.min(23, Math.round(Number(s.startHourUtc ?? 0))));
+        const end = Math.max(0, Math.min(23, Math.round(Number(s.endHourUtc ?? 0))));
+        return {
+          name: String(s.name || '').trim().slice(0, 80),
+          badge: String(s.badge || '').trim().slice(0, 30),
+          genre: String(s.genre || '').trim().slice(0, 40),
+          startHourUtc: Number.isFinite(start) ? start : 0,
+          endHourUtc: Number.isFinite(end) ? end : 0,
+          ...(s.playlistId && mongoose.isValidObjectId(s.playlistId) ? { playlistId: s.playlistId } : {}),
+          ...(Array.isArray(s.curatedMediaIds)
+            ? {
+                curatedMediaIds: s.curatedMediaIds.filter((mid) => mongoose.isValidObjectId(mid)),
+              }
+            : {}),
+        };
+      });
+  }
+  return patch;
+}
+
+router.post('/radio-stations', action(async (req, res) => {
+  const patch = sanitizeRadioStationPatch(req.body);
+  if (!patch.name || typeof patch.name !== 'string' || !patch.name.trim()) {
+    throw httpError(400, 'Station name is required.');
   }
 
   const stationId = new mongoose.Types.ObjectId();
@@ -3300,33 +3371,7 @@ router.post('/radio-stations', action(async (req, res) => {
 
 router.patch('/radio-stations/:id', action(async (req, res) => {
   const stationId = id(req.params.id);
-  const patch = pick(req.body, [
-    'name',
-    'frequency',
-    'tagline',
-    'genre',
-    'color',
-    'badge',
-    'listeners',
-    'streamUrl',
-    'playbackMode',
-    'isPremium',
-    'coverImage',
-    'playlistId',
-    'curatedMediaIds',
-    'isActive',
-    'order',
-  ]);
-  if (patch.streamUrl !== undefined) {
-    const trimmed = String(patch.streamUrl || '').trim();
-    if (trimmed) {
-      const clean = sanitizeStreamUrl(trimmed);
-      if (!clean) throw httpError(400, 'Stream URL must be a valid http or https audio URL.');
-      patch.streamUrl = clean;
-    } else {
-      patch.streamUrl = '';
-    }
-  }
+  const patch = sanitizeRadioStationPatch(req.body);
 
   const station = await audited(req, 'radioStation.update', stationId, Object.keys(patch), async (session) => {
     const updated = await RadioStation.findByIdAndUpdate(stationId, { $set: patch }, { new: true, session });
@@ -3652,6 +3697,36 @@ router.put('/store-settings', action(async (req, res) => {
       throw httpError(400, 'Self-cancel window must be between 0 and 10080 minutes.');
     }
     patch.selfCancelWindowMinutes = cancelMins;
+  }
+
+  if (req.body.autoPromoRules && typeof req.body.autoPromoRules === 'object') {
+    const cur = current.autoPromoRules || {};
+    const rules = req.body.autoPromoRules;
+    const clampPct = (v, fallback) => {
+      const n = Number(v ?? fallback);
+      return Math.max(0, Math.min(50, Number.isFinite(n) ? Number(n.toFixed(2)) : fallback));
+    };
+    const thresholdVal = Math.round(Number(rules.cartThresholdCents ?? cur.cartThresholdCents ?? 0));
+    patch.autoPromoRules = {
+      subscriberPerksEnabled:
+        rules.subscriberPerksEnabled !== undefined
+          ? Boolean(rules.subscriberPerksEnabled)
+          : Boolean(cur.subscriberPerksEnabled),
+      tierDiscountPercent: {
+        gold: clampPct(rules.tierDiscountPercent?.gold, cur.tierDiscountPercent?.gold ?? 5),
+        platinum: clampPct(rules.tierDiscountPercent?.platinum, cur.tierDiscountPercent?.platinum ?? 10),
+        diamond: clampPct(rules.tierDiscountPercent?.diamond, cur.tierDiscountPercent?.diamond ?? 15),
+      },
+      subscriberFreeShipping:
+        rules.subscriberFreeShipping !== undefined
+          ? Boolean(rules.subscriberFreeShipping)
+          : Boolean(cur.subscriberFreeShipping),
+      cartThresholdCents: Math.max(0, Math.min(10_000_000, Number.isFinite(thresholdVal) ? thresholdVal : 0)),
+      cartThresholdDiscountPercent: clampPct(
+        rules.cartThresholdDiscountPercent,
+        cur.cartThresholdDiscountPercent ?? 0
+      ),
+    };
   }
 
   const updated = await audited(
@@ -4419,6 +4494,128 @@ router.patch('/support-messages/:id', action(async (req, res) => {
   if (!doc) throw httpError(404, 'Support message not found.');
 
   res.json({ data: doc });
+}));
+
+// Bulk Store Fulfillment & Smart Inventory Alert Center
+router.get('/store/inventory-alerts', action(async (_req, res) => {
+  const data = await getStoreInventoryAlerts();
+  res.json({ data });
+}));
+
+router.get('/store/abandoned-carts', action(async (req, res) => {
+  const data = await getAbandonedCarts({
+    minIdleHours: req.query.minIdleHours ?? 2,
+    maxAgeDays: req.query.maxAgeDays ?? 14,
+  });
+  res.json({ data });
+}));
+
+router.post('/store/abandoned-carts/:cartId/recover', action(async (req, res) => {
+  const data = await sendCartRecovery({
+    cartId: req.params.cartId,
+    couponCode: req.body?.couponCode || '',
+  });
+  await Audit.create({
+    actor: req.user.userId,
+    action: 'store.cart_recovery',
+    target: String(req.params.cartId),
+    targetType: 'store',
+    targetTitle: data.email || String(req.params.cartId),
+    after: data,
+  }).catch(() => {});
+  res.json({ data });
+}));
+
+router.post('/store/bulk-stock', action(async (req, res) => {
+  const data = await bulkUpdateProductStock({
+    rows: req.body?.rows,
+    csvText: req.body?.csvText,
+  });
+  await Audit.create({
+    actor: req.user.userId,
+    action: 'store.bulk_stock',
+    target: 'products',
+    targetType: 'store',
+    targetTitle: `Bulk stock update (${data.updatedCount} updated)`,
+    fields: ['stock', 'variantStock', 'price'],
+    after: { updatedCount: data.updatedCount, skippedCount: data.skippedCount },
+  }).catch(() => {});
+  res.json({ data });
+}));
+
+router.post('/orders/bulk-fulfill', action(async (req, res) => {
+  const data = await bulkFulfillOrders({
+    rows: req.body?.rows,
+    csvText: req.body?.csvText,
+  });
+  await Audit.create({
+    actor: req.user.userId,
+    action: 'order.bulk_fulfill',
+    target: 'orders',
+    targetType: 'order',
+    targetTitle: `Bulk fulfillment (${data.updatedCount} updated)`,
+    fields: ['status', 'carrier', 'trackingNumber', 'trackingUrl'],
+    after: { updatedCount: data.updatedCount, skippedCount: data.skippedCount },
+  }).catch(() => {});
+  res.json({ data });
+}));
+
+// Automated Ops Jobs & Queue Control Center
+router.get('/ops/overview', action(async (_req, res) => {
+  const data = await getOpsOverview();
+  res.json({ data });
+}));
+
+router.post('/ops/run', action(async (req, res) => {
+  const job = String(req.body?.job || '').trim();
+  const data = await runOpsJob(job);
+  await Audit.create({
+    actor: req.user.userId,
+    action: `ops.run.${job}`,
+    target: job || 'ops',
+    targetType: 'system',
+    targetTitle: data?.summary || job,
+    after: data,
+  }).catch(() => {});
+  res.json({ data });
+}));
+
+router.post('/ops/test-alert', action(async (req, res) => {
+  const data = await sendTestOpsAlert(req.user?.email || '');
+  res.json({ data });
+}));
+
+// Dynamic Merchandising & Editorial Controls
+router.get('/merchandising', action(async (req, res) => {
+  const data = await getEditorialMerchandisingOverview({
+    search: req.query.search || '',
+  });
+  res.json({ data });
+}));
+
+router.patch('/merchandising/:entityType/:id', action(async (req, res) => {
+  const { entityType, id: targetId } = req.params;
+  const data = await updateEditorialPlacement({
+    entityType,
+    id: targetId,
+    editorialPriority: req.body?.editorialPriority,
+    isFeatured: req.body?.isFeatured,
+    scheduledPublishAt: req.body?.scheduledPublishAt,
+  });
+  await Audit.create({
+    actor: req.user.userId,
+    action: `merchandising.update.${entityType}`,
+    target: String(targetId),
+    targetType: entityType,
+    targetTitle: data?.title || data?.name || entityType,
+    fields: Object.keys(req.body || {}),
+    after: {
+      editorialPriority: data?.editorialPriority,
+      isFeatured: data?.isFeatured,
+      scheduledPublishAt: data?.scheduledPublishAt,
+    },
+  }).catch(() => {});
+  res.json({ data });
 }));
 
 export default router;

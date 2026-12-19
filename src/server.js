@@ -48,6 +48,11 @@ const startServer = async () => {
       import('./modules/auth/deletedAccountPurgeJob.js')
         .then(({ scheduleDeletedAccountPurge }) => scheduleDeletedAccountPurge())
         .catch(() => {});
+
+      // Background ops schedulers (unpaid order expiry, IAP sync, scheduled drops)
+      import('./modules/admin/opsScheduler.js')
+        .then(({ startOpsScheduler }) => startOpsScheduler())
+        .catch(() => {});
     });
   } catch (serverError) {
     logger.error('❌ Failed to start server:', serverError);

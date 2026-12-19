@@ -16,6 +16,7 @@ const ProductSchema = new Schema({
   colors: [{ type: String }],
   colorImages: { type: Schema.Types.Mixed, default: {} },
   isFeatured: { type: Boolean, default: false, index: true },
+  editorialPriority: { type: Number, default: 0, min: -100, max: 1000, index: true },
   variantStock: { type: Schema.Types.Mixed, default: {} },
   bundleMedia: { type: mongoose.Schema.Types.ObjectId, ref: 'Media', default: null },
   bundleDiscountPercent: { type: Number, default: 0 },

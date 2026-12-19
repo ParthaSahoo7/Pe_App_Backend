@@ -53,6 +53,18 @@ const PlaylistSchema = new Schema({
     type: Boolean,
     default: true,
   },
+  isFeatured: {
+    type: Boolean,
+    default: false,
+    index: true,
+  },
+  editorialPriority: {
+    type: Number,
+    default: 0,
+    min: -100,
+    max: 1000,
+    index: true,
+  },
 }, { timestamps: true });
 
 // Index for efficient querying by user and visibility

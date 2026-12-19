@@ -17,6 +17,8 @@ const CartSchema = new Schema({
     ref: 'UserAuth',
     required: true,
   },
+  recoveryNotifiedAt: { type: Date, default: null },
+  recoveryCount: { type: Number, default: 0, min: 0 },
 }, { timestamps: true, optimisticConcurrency: true });
 CartSchema.index({ user: 1 }, { unique: true });
 

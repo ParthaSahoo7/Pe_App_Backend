@@ -115,6 +115,17 @@ export function buildDefaultPlatformSettings() {
       merchArtistSharePercent: 80,
       minimumPayoutUsd: 50,
     },
+    opsAlerts: {
+      enabled: false,
+      webhookUrl: '',
+      alertEmail: '',
+      notifyOnReport: true,
+      notifyOnTranscodeFail: true,
+      notifyOnOutOfStock: true,
+      dailyDigestEnabled: false,
+      dailyDigestHourUtc: 14,
+      lastDigestDate: '',
+    },
   };
 }
 
@@ -250,6 +261,46 @@ export function sanitizePlatformSettingsPatch(body = {}, current = buildDefaultP
       streamArtistSharePercent: Math.max(0, Math.min(100, Number.isFinite(streamPct) ? streamPct : 70)),
       merchArtistSharePercent: Math.max(0, Math.min(100, Number.isFinite(merchPct) ? merchPct : 80)),
       minimumPayoutUsd: Math.max(0, Math.min(10000, Number.isFinite(minPay) ? minPay : 50)),
+    };
+  }
+
+  if (body.opsAlerts && typeof body.opsAlerts === 'object') {
+    const cur = current.opsAlerts || {};
+    const digestHour = Number(body.opsAlerts.dailyDigestHourUtc ?? cur.dailyDigestHourUtc ?? 14);
+    patch.opsAlerts = {
+      enabled:
+        body.opsAlerts.enabled !== undefined
+          ? Boolean(body.opsAlerts.enabled)
+          : Boolean(cur.enabled),
+      webhookUrl:
+        body.opsAlerts.webhookUrl !== undefined
+          ? cleanUrl(body.opsAlerts.webhookUrl)
+          : cur.webhookUrl || '',
+      alertEmail:
+        body.opsAlerts.alertEmail !== undefined
+          ? cleanStr(body.opsAlerts.alertEmail, 180)
+          : cur.alertEmail || '',
+      notifyOnReport:
+        body.opsAlerts.notifyOnReport !== undefined
+          ? Boolean(body.opsAlerts.notifyOnReport)
+          : cur.notifyOnReport !== false,
+      notifyOnTranscodeFail:
+        body.opsAlerts.notifyOnTranscodeFail !== undefined
+          ? Boolean(body.opsAlerts.notifyOnTranscodeFail)
+          : cur.notifyOnTranscodeFail !== false,
+      notifyOnOutOfStock:
+        body.opsAlerts.notifyOnOutOfStock !== undefined
+          ? Boolean(body.opsAlerts.notifyOnOutOfStock)
+          : cur.notifyOnOutOfStock !== false,
+      dailyDigestEnabled:
+        body.opsAlerts.dailyDigestEnabled !== undefined
+          ? Boolean(body.opsAlerts.dailyDigestEnabled)
+          : Boolean(cur.dailyDigestEnabled),
+      dailyDigestHourUtc: Math.max(
+        0,
+        Math.min(23, Math.round(Number.isFinite(digestHour) ? digestHour : 14))
+      ),
+      lastDigestDate: cur.lastDigestDate || '',
     };
   }
 

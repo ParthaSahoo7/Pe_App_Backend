@@ -3,6 +3,7 @@ import { S3Client, HeadObjectCommand, GetObjectCommand } from '@aws-sdk/client-s
 import Album from '../../models/Album.js';
 import Media from '../../models/Media.js';
 import { recalculateAlbumMetrics } from '../album/albumServices.js';
+import { dispatchOpsAlert } from '../admin/opsAlertService.js';
 const client = () => new MediaConvertClient({ region: process.env.AWS_REGION, endpoint: process.env.AWS_MEDIACONVERT_ENDPOINT });
 const s3 = () => new S3Client({ region: process.env.AWS_REGION });
 export function mediaJobSettings(media, bucket) {
@@ -23,7 +24,17 @@ export async function reconcileMedia(id) {
  const media = await Media.findById(id); if (!media || media.transcodingStatus === 'completed') return;
  if (!media.mediaConvertJobId) { const result = await submitMediaJob(media); media.mediaConvertJobId = result.Job.Id; media.transcodingStatus = 'processing'; await media.save(); }
  const { Job: job } = await client().send(new GetJobCommand({ Id: media.mediaConvertJobId }));
- if (['ERROR','CANCELED'].includes(job.Status)) { media.transcodingStatus = 'failed'; await media.save(); return; }
+ if (['ERROR','CANCELED'].includes(job.Status)) {
+  media.transcodingStatus = 'failed';
+  await media.save();
+  void dispatchOpsAlert({
+    type: 'transcode_fail',
+    title: `MediaConvert Failed: ${media.title || media._id}`,
+    details: `MediaConvert job ${media.mediaConvertJobId} ended with status ${job.Status}.`,
+    severity: 'critical',
+  });
+  return;
+ }
  if (job.Status !== 'COMPLETE') return;
  const base = media.s3KeyOriginal.split('/').pop().replace(/\.[^/.]+$/, '');
  const key = `offline/${media._id}/${base}_offline.mp4`;

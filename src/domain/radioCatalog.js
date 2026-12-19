@@ -20,17 +20,71 @@ export function sanitizeStreamUrl(url) {
   }
 }
 
-export function matchStationTracks(station, catalogMedia = []) {
-  const curated = Array.isArray(station?.curatedMediaIds) ? station.curatedMediaIds.filter(Boolean) : [];
-  const playlistTracks = Array.isArray(station?.playlistId?.mediaItems)
-    ? station.playlistId.mediaItems.filter(Boolean)
+/**
+ * Resolves the active dayparting show schedule for a radio station at a given UTC timestamp.
+ */
+export function resolveActiveRadioSchedule(station, nowMs = Date.now()) {
+  const blocks = Array.isArray(station?.schedules) ? station.schedules : [];
+  if (!blocks.length) return null;
+  const hourUtc = new Date(nowMs).getUTCHours();
+
+  return (
+    blocks.find((block) => {
+      if (!block) return false;
+      const start = Number(block.startHourUtc);
+      const end = Number(block.endHourUtc);
+      if (!Number.isFinite(start) || !Number.isFinite(end)) return false;
+      if (start === end) return true;
+      if (start < end) return hourUtc >= start && hourUtc < end;
+      return hourUtc >= start || hourUtc < end;
+    }) || null
+  );
+}
+
+/**
+ * Deterministic hourly track rotation so every listener gets the same track order in a given hour
+ * while preventing repeat opening songs across days.
+ */
+export function rotateTracksByHour(tracks = [], nowMs = Date.now()) {
+  const list = Array.isArray(tracks) ? tracks.filter(Boolean) : [];
+  if (list.length <= 1) return list;
+  const hourSeed = Math.floor(nowMs / 3_600_000);
+  const shift = hourSeed % list.length;
+  return [...list.slice(shift), ...list.slice(0, shift)];
+}
+
+export function matchStationTracks(station, catalogMedia = [], nowMs = Date.now()) {
+  const activeSchedule = resolveActiveRadioSchedule(station, nowMs);
+  const schedCurated = Array.isArray(activeSchedule?.curatedMediaIds)
+    ? activeSchedule.curatedMediaIds.filter(Boolean)
+    : [];
+  const schedPlaylist = Array.isArray(activeSchedule?.playlistId?.mediaItems)
+    ? activeSchedule.playlistId.mediaItems.filter(Boolean)
     : [];
 
-  if (curated.length > 0) return curated;
-  if (playlistTracks.length > 0) return playlistTracks;
+  const curated =
+    schedCurated.length > 0
+      ? schedCurated
+      : Array.isArray(station?.curatedMediaIds)
+      ? station.curatedMediaIds.filter(Boolean)
+      : [];
+  const playlistTracks =
+    schedPlaylist.length > 0
+      ? schedPlaylist
+      : Array.isArray(station?.playlistId?.mediaItems)
+      ? station.playlistId.mediaItems.filter(Boolean)
+      : [];
+
+  let baseTracks = null;
+  if (curated.length > 0) baseTracks = curated;
+  else if (playlistTracks.length > 0) baseTracks = playlistTracks;
+
+  if (baseTracks) {
+    return station?.autoRotateTracks ? rotateTracksByHour(baseTracks, nowMs) : baseTracks;
+  }
   if (!Array.isArray(catalogMedia) || catalogMedia.length === 0) return [];
 
-  const g = String(station?.genre || '').toLowerCase().trim();
+  const g = String(activeSchedule?.genre || station?.genre || '').toLowerCase().trim();
   const keywords = GENRE_SYNONYMS[g] || (g ? [g] : []);
 
   if (g === 'podcast') {
@@ -109,7 +163,8 @@ export function computeLiveRadioCursor(station, tracks = [], nowMs = Date.now())
 
 export function enrichStationPayload(station, catalogMedia = [], nowMs = Date.now()) {
   const cleanStreamUrl = sanitizeStreamUrl(station?.streamUrl || '');
-  const tracks = matchStationTracks(station, catalogMedia);
+  const activeSchedule = resolveActiveRadioSchedule(station, nowMs);
+  const tracks = matchStationTracks(station, catalogMedia, nowMs);
   const modePref = station?.playbackMode || 'auto';
   const resolvedMode =
     modePref === 'stream' && cleanStreamUrl
@@ -127,6 +182,13 @@ export function enrichStationPayload(station, catalogMedia = [], nowMs = Date.no
 
   return {
     ...station,
+    ...(activeSchedule
+      ? {
+          activeShowName: activeSchedule.name || '',
+          badge: activeSchedule.badge || station.badge,
+          genre: activeSchedule.genre || station.genre,
+        }
+      : { activeShowName: '' }),
     streamUrl: cleanStreamUrl,
     isLiveStream: resolvedMode === 'stream',
     resolvedMode,
